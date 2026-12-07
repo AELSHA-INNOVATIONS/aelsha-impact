@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { validate, parseRef, minutes, countChars } from '../shared/format.js';
+import { validate, parseRef, minutes, countChars } from '../web/js/format.js';
 
 const words = (n) => Array.from({ length: n }, () => 'peace').join(' ');
 const good = (over = {}) => ({

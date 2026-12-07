@@ -7,10 +7,10 @@ Free to run: Firebase Spark (Hosting, Google sign-in, Firestore) in its own proj
 ## Parts
 | Path | What | Status |
 | --- | --- | --- |
-| `shared/format.js` | The piece format rules (lengths per script, references, plain text). Used by the Desk pages, the publisher and the check | Done |
+| `web/js/format.js` | The piece format rules (lengths per script, references, plain text). Used by the Desk pages, the publisher and the check | Done |
 | `publish/build.mjs` | Turns approved pieces into signed `manna/<lang>/<yyyy-mm>.json` and `index.json` (ECDSA P-256 envelopes) | Done |
-| `web/` | The Desk pages (plain HTML and JS modules, Firebase SDK from Google's CDN) | After ADR 0050 is approved |
-| `firestore.rules` + tests | Roles, two approvals, locked approved text | After ADR 0050 is approved |
+| `web/` | The Desk pages: sign-in, my public line, my pieces and the editor (live counts, preview, next free date), review (two approvals, checklist, send back), calendar, admin (invites, withdraw, delete permanently). Plain HTML and JS modules, Firebase SDK from Google's CDN | Done; tested end to end on the emulators |
+| `firestore.rules` + tests | Invites, roles, two approvals, calendar slots, locked approved text, admin withdraw and delete | Done (12 emulator tests) |
 | `.github/workflows/manna-publish.yml` | Twice-daily publisher with keyless sign-in | After the Firebase project exists (founder step P27) |
 
 ## Signed file envelope
@@ -20,4 +20,12 @@ Free to run: Firebase Spark (Hosting, Google sign-in, Firestore) in its own proj
 The app pins the public key, verifies `sig` against the exact `payload` bytes, then parses `payload`. Never edit a published file by hand: the signature would break and phones would refuse it.
 
 ## Tests
-`cd desk && npm test` (Node 20+, no installs).
+- `npm test`: format and publisher (Node 20+, no installs).
+- `npm ci && npm run test:rules`: security rules on the Firestore emulator (needs Java).
+- `test/e2e-smoke.cjs`: the whole Desk in a browser on the emulators (see the file's header).
+
+## Run it locally
+`npx firebase emulators:start --only auth,firestore,hosting --project demo-manna`, open http://localhost:5000. On localhost the pages use the emulators and a demo project.
+
+## Deploy (admin, after founder step P27)
+Paste the web config into `web/js/config.js`, then `npx firebase deploy --only hosting,firestore --project aelsha-manna`.

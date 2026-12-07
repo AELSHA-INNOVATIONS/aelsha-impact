@@ -10,7 +10,7 @@
 // phone verifies exactly the bytes that were signed, with no re-encoding.
 
 import { createSign, createVerify } from 'node:crypto';
-import { validate, minutes } from '../shared/format.js';
+import { validate, minutes } from '../web/js/format.js';
 
 const PUBLIC_FIELDS = ['id', 'rev', 'cadence', 'date', 'title', 'verse', 'passage', 'reflection', 'prayer', 'thought', 'series', 'care'];
 const AUTHOR_FIELDS = ['id', 'name', 'role', 'ministry', 'place'];
