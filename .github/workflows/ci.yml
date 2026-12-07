@@ -21,3 +21,5 @@ jobs:
         run: |
           python3 -m unittest discover -s tests -t .
           node --test tests/*.test.mjs
+      - name: Manna Desk format and publisher tests
+        run: node --test desk/test/*.test.mjs

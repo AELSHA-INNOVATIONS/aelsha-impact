@@ -1,0 +1,10 @@
+{
+  "name": "manna-desk",
+  "private": true,
+  "type": "module",
+  "description": "Manna Writer's Desk and publisher (ADR 0049, 0050 in aelsha-firstfruits)",
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": { "node": ">=20" }
+}
