@@ -1,6 +1,6 @@
 // End-to-end smoke of the Desk on the Firebase emulators (writer -> two reviewers -> admin
 // withdraw and delete). Needs Playwright with Chromium (not a dependency here):
-//   npx firebase emulators:start --only auth,firestore,hosting --project demo-manna
+//   npx firebase emulators:start --config firebase.local.json --only auth,firestore,hosting --project demo-manna
 //   node test/e2e-smoke.cjs /tmp/out
 // The Firebase SDK is served from node_modules in place of Google's CDN.
 const { chromium } = require('playwright');

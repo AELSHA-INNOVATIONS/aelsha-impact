@@ -1,0 +1,170 @@
+// Manna publisher (ADR 0049, 0050): reads approved pieces from the Desk's
+// Firestore, signs them with buildFiles() and writes a complete Firebase
+// Hosting site for the files host (https://aelsha-manna.web.app/manna/...).
+// Every run builds the whole site, and every deploy replaces the whole
+// release, so withdrawn and deleted pieces leave with no public history.
+//
+//   node publish/run.mjs [outDir]          (default outDir: ./site)
+//
+// Env:
+//   GOOGLE_OAUTH_ACCESS_TOKEN  access token (google-github-actions/auth, token_format: access_token)
+//   MANNA_SIGNING_KEY          PKCS#8 PEM, EC P-256. Never logged, never written to disk.
+//   MANNA_KEY_ID               key id in the envelope (default k1)
+//   MANNA_FIRESTORE_PROJECT    Firestore project (default aelsha-manna)
+//
+// Node built-ins only (fetch, crypto, fs).
+
+import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { createPrivateKey } from 'node:crypto';
+import { buildFiles } from './build.mjs';
+
+const FIRESTORE = 'https://firestore.googleapis.com/v1';
+const KEEP_WITHDRAWN_DAYS = 60; // phones cache at most 60 days (ADR 0049)
+const PUBLIC_ID = /^[A-Za-z0-9]{1,40}$/;
+
+// Firebase Hosting config for the files site. Short cache so a withdrawal
+// reaches phones within minutes of a publish; no redirects (the app treats a
+// redirect as a failure).
+export const FILES_SITE_CONFIG = {
+  hosting: {
+    public: 'public',
+    ignore: ['**/.*'],
+    cleanUrls: false,
+    trailingSlash: false,
+    headers: [
+      {
+        source: '/manna/**',
+        headers: [
+          { key: 'Cache-Control', value: 'public, max-age=300' },
+          { key: 'Content-Type', value: 'application/json; charset=utf-8' },
+          { key: 'X-Content-Type-Options', value: 'nosniff' },
+        ],
+      },
+      {
+        source: '**',
+        headers: [{ key: 'Referrer-Policy', value: 'no-referrer' }],
+      },
+    ],
+  },
+};
+
+/** Firestore REST Value -> plain JS value. */
+export function decodeValue(v) {
+  if (v == null) return null;
+  if ('stringValue' in v) return v.stringValue;
+  if ('integerValue' in v) return Number(v.integerValue);
+  if ('doubleValue' in v) return Number(v.doubleValue);
+  if ('booleanValue' in v) return v.booleanValue;
+  if ('nullValue' in v) return null;
+  if ('timestampValue' in v) return v.timestampValue;
+  if ('mapValue' in v) return decodeFields(v.mapValue.fields ?? {});
+  if ('arrayValue' in v) return (v.arrayValue.values ?? []).map(decodeValue);
+  return null;
+}
+const decodeFields = (fields) => Object.fromEntries(Object.entries(fields).map(([k, v]) => [k, decodeValue(v)]));
+
+async function runQuery(fetchFn, project, token, collection, field, value) {
+  const url = `${FIRESTORE}/projects/${project}/databases/(default)/documents:runQuery`;
+  const body = {
+    structuredQuery: {
+      from: [{ collectionId: collection }],
+      where: { fieldFilter: { field: { fieldPath: field }, op: 'EQUAL', value: { stringValue: value } } },
+    },
+  };
+  const res = await fetchFn(url, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw new Error(`Firestore ${collection} query failed: HTTP ${res.status}`);
+  const rows = await res.json();
+  return rows.filter((r) => r.document).map((r) => ({
+    docId: r.document.name.split('/').pop(),
+    ...decodeFields(r.document.fields ?? {}),
+  }));
+}
+
+/** The id phones see: "<lang>-<Firestore doc id>" (buildFiles groups withdrawn ids by the lang prefix). */
+export const publicId = (lang, docId) => `${lang}-${docId}`;
+
+/** Reads approved pieces and the withdrawn ids from Firestore. */
+export async function readDesk({ fetchFn, project, token, now }) {
+  const approved = await runQuery(fetchFn, project, token, 'pieces', 'status', 'approved');
+  const withdrawnDocs = await runQuery(fetchFn, project, token, 'pieces', 'status', 'withdrawn');
+  const deletes = await runQuery(fetchFn, project, token, 'audit', 'to', 'deleted');
+
+  const cutoffMs = now.getTime() - KEEP_WITHDRAWN_DAYS * 86400000;
+  const cutoffDate = new Date(cutoffMs).toISOString().slice(0, 10);
+
+  // Two different approvals are required; the rules enforce it, this checks again.
+  const pieces = approved
+    .filter((d) => PUBLIC_ID.test(d.docId) && d.approvals?.editor && d.approvals?.doctrine && d.approvals.editor !== d.approvals.doctrine)
+    .map((d) => ({ ...d, id: publicId(d.lang, d.docId) }));
+
+  const withdrawn = new Set();
+  for (const d of withdrawnDocs) {
+    if (PUBLIC_ID.test(d.docId) && typeof d.date === 'string' && d.date >= cutoffDate) withdrawn.add(publicId(d.lang, d.docId));
+  }
+  // A deleted piece no longer says which language it was in, so its id is
+  // listed under every language that has pieces, for the cache window only.
+  const langs = new Set([...approved, ...withdrawnDocs].map((d) => d.lang));
+  for (const a of deletes) {
+    if (!PUBLIC_ID.test(a.pieceId ?? '') || !(Number(a.at) >= cutoffMs)) continue;
+    for (const lang of langs) withdrawn.add(publicId(lang, a.pieceId));
+  }
+  return { pieces, withdrawn: [...withdrawn].sort() };
+}
+
+/** Writes outDir/public/... and outDir/firebase.json. Returns the counts. */
+export async function run({ env, fetchFn = fetch, outDir, now = new Date(), log = console.log }) {
+  const token = env.GOOGLE_OAUTH_ACCESS_TOKEN;
+  const pem = env.MANNA_SIGNING_KEY;
+  if (!token) throw new Error('GOOGLE_OAUTH_ACCESS_TOKEN is not set');
+  if (!pem) throw new Error('MANNA_SIGNING_KEY is not set');
+  let key;
+  try {
+    key = createPrivateKey(pem);
+  } catch {
+    throw new Error('MANNA_SIGNING_KEY is not a readable private key'); // never echo the value
+  }
+  if (key.asymmetricKeyType !== 'ec' || key.asymmetricKeyDetails?.namedCurve !== 'prime256v1') {
+    throw new Error('MANNA_SIGNING_KEY must be an EC P-256 key');
+  }
+  const project = env.MANNA_FIRESTORE_PROJECT || 'aelsha-manna';
+  const keyId = env.MANNA_KEY_ID || 'k1';
+
+  const { pieces, withdrawn } = await readDesk({ fetchFn, project, token, now });
+  let built;
+  try {
+    built = buildFiles(pieces, { now, keyId, privateKeyPem: pem, withdrawn });
+  } catch {
+    throw new Error('Signing failed (check MANNA_SIGNING_KEY)');
+  }
+  const { files, skipped } = built;
+
+  const out = resolve(outDir);
+  if (out === resolve('.') || out === dirname(out)) throw new Error('outDir must be a dedicated folder');
+  await rm(out, { recursive: true, force: true });
+  const pub = join(out, 'public');
+  await mkdir(pub, { recursive: true });
+  await writeFile(join(pub, 'index.html'), '<!DOCTYPE html><title></title>\n');
+  for (const [path, text] of files) {
+    const target = join(pub, path);
+    await mkdir(dirname(target), { recursive: true });
+    await writeFile(target, text);
+  }
+  await writeFile(join(out, 'firebase.json'), JSON.stringify(FILES_SITE_CONFIG, null, 2) + '\n');
+
+  for (const s of skipped) log(`skipped ${s.id}: ${s.problems.join('; ')}`);
+  log(`built ${files.size} files from ${pieces.length} approved pieces; ${withdrawn.length} withdrawn ids; ${skipped.length} skipped`);
+  return { files: files.size, pieces: pieces.length, withdrawn: withdrawn.length, skipped: skipped.length };
+}
+
+if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
+  run({ env: process.env, outDir: process.argv[2] ?? 'site' }).catch((e) => {
+    console.error(`publish failed: ${e.message}`);
+    process.exit(1);
+  });
+}
