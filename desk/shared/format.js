@@ -90,6 +90,8 @@ export function validate(piece) {
   if (!LANGS.includes(lang)) p.push('lang: not one of the ten app languages');
   if (!CADENCES.includes(piece.cadence)) p.push('cadence: daily, weekly or monthly');
   if (!validDate(piece.date)) p.push('date: a real date as YYYY-MM-DD');
+  else if (piece.cadence === 'weekly' && new Date(`${piece.date}T00:00:00Z`).getUTCDay() !== 1) p.push('date: weekly pieces start on a Monday');
+  else if (piece.cadence === 'monthly' && !piece.date.endsWith('-01')) p.push('date: monthly pieces start on the 1st');
 
   const title = (piece.title ?? '').trim();
   if (lang === 'zh-Hans') {

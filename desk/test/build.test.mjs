@@ -8,7 +8,7 @@ const priv = privateKey.export({ type: 'pkcs8', format: 'pem' });
 const pub = publicKey.export({ type: 'spki', format: 'pem' });
 const words = (n) => Array.from({ length: n }, () => 'grace').join(' ');
 const piece = (id, date, over = {}) => ({
-  id, rev: 1, lang: 'en', cadence: 'weekly', date, title: 'Peace that stands guard', verse: 'PHP 4:6-7',
+  id, rev: 1, lang: 'en', cadence: 'daily', date, title: 'Peace that stands guard', verse: 'PHP 4:6-7',
   reflection: words(250), prayer: words(40), thought: 'Worry knocks; peace answers.',
   author: { id: 'a17x', name: 'Pr. A', email: 'secret@example.org', uid: 'firebaseUid' }, ...over,
 });

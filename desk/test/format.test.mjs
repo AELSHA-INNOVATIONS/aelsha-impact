@@ -58,3 +58,10 @@ test('reading time is about 3 minutes for a typical piece', () => {
   assert.equal(minutes(good({ reflection: words(300), prayer: words(60) })), 2);
   assert.ok(minutes(good({ reflection: words(350), prayer: words(90) })) >= 2);
 });
+
+test('weekly pieces start on Monday and monthly ones on the 1st', () => {
+  assert.match(validate(good({ date: '2027-01-05' })).join(), /Monday/);
+  assert.match(validate(good({ cadence: 'monthly', date: '2027-01-04' })).join(), /1st/);
+  assert.deepEqual(validate(good({ cadence: 'monthly', date: '2027-02-01' })), []);
+  assert.deepEqual(validate(good({ cadence: 'daily', date: '2027-01-05' })), []);
+});

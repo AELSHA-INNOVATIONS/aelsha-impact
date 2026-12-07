@@ -22,4 +22,17 @@ jobs:
           python3 -m unittest discover -s tests -t .
           node --test tests/*.test.mjs
       - name: Manna Desk format and publisher tests
-        run: node --test desk/test/*.test.mjs
+        run: node --test desk/test/format.test.mjs desk/test/build.test.mjs
+
+  desk-rules:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Firestore rules tests on the emulator
+        working-directory: desk
+        run: |
+          npm ci --ignore-scripts
+          npm run test:rules

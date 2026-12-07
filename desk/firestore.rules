@@ -1,0 +1,167 @@
+rules_version = '2';
+// Manna Writer's Desk (ADR 0050). Readers never touch Firestore: the publisher
+// reads with a service account (IAM, not these rules) and phones read signed
+// files from GitHub. Everything here is about writers, reviewers and admins.
+//
+// roles/{uid}:   { email, roles: { author, doctrine, admin: bool, editor: [langs] } }
+// invites/{email}: same `roles` map; written by admins; lets a person claim a role
+// profiles/{uid}: { authorId, name, role, ministry, place }  (the public line)
+// pieces/{id}:   see PIECE below
+// slots/{lang_cadence_key}: { pieceId }  one approved piece per calendar slot
+// audit/{id}:    append-only record of every state change
+service cloud.firestore {
+  match /databases/{db}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function me() { return get(/databases/$(db)/documents/roles/$(request.auth.uid)).data.roles; }
+    function hasRoleDoc() { return signedIn() && exists(/databases/$(db)/documents/roles/$(request.auth.uid)); }
+    function isAdmin() { return hasRoleDoc() && me().admin == true; }
+    function isAuthor() { return hasRoleDoc() && me().author == true; }
+    function isDoctrine() { return hasRoleDoc() && me().doctrine == true; }
+    function edits(lang) { return hasRoleDoc() && lang in me().editor; }
+
+    // ---- roles and invites -------------------------------------------------
+    match /invites/{email} {
+      allow read: if isAdmin() || (signedIn() && request.auth.token.email == email);
+      allow write: if isAdmin();
+    }
+    match /roles/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isAdmin());
+      allow write: if isAdmin();
+      // A newly signed-in person claims exactly the roles an admin invited them to.
+      allow create: if signedIn() && request.auth.uid == uid
+        && request.auth.token.email_verified == true
+        && request.resource.data.email == request.auth.token.email
+        && exists(/databases/$(db)/documents/invites/$(request.auth.token.email))
+        && request.resource.data.roles == get(/databases/$(db)/documents/invites/$(request.auth.token.email)).data.roles
+        && request.resource.data.keys().hasOnly(['email', 'roles']);
+    }
+
+    // ---- the public line -------------------------------------------------
+    match /profiles/{uid} {
+      allow read: if hasRoleDoc();
+      allow create: if isAuthor() && request.auth.uid == uid
+        && request.resource.data.authorId is string
+        && request.resource.data.authorId.matches('^[a-z0-9]{8,32}$')
+        && validProfile(request.resource.data);
+      allow update: if isAuthor() && request.auth.uid == uid
+        && request.resource.data.authorId == resource.data.authorId
+        && validProfile(request.resource.data);
+      allow delete: if isAdmin();
+    }
+    function validProfile(d) {
+      return d.keys().hasOnly(['authorId', 'name', 'role', 'ministry', 'place'])
+        && d.name is string && d.name.size() > 0 && d.name.size() <= 80
+        && (!('role' in d) || (d.role is string && d.role.size() <= 80))
+        && (!('ministry' in d) || (d.ministry is string && d.ministry.size() <= 80))
+        && (!('place' in d) || (d.place is string && d.place.size() <= 80));
+    }
+
+    // ---- pieces --------------------------------------------------------------
+    // PIECE: authorUid, author{public line}, lang, cadence, date, title, verse,
+    // passage, reflection, prayer, thought, series, care, status, rev,
+    // approvals{editor, doctrine}, notes, updatedAt
+    function content() {
+      return ['lang', 'cadence', 'date', 'title', 'verse', 'passage', 'reflection', 'prayer', 'thought', 'series', 'care', 'author'];
+    }
+    function langs() { return ['en', 'ta', 'es', 'pt-BR', 'fr', 'ru', 'zh-Hans', 'de', 'te', 'ml']; }
+    function contentSame() { return request.resource.data.diff(resource.data).affectedKeys().hasAny(content()) == false; }
+    function only(keys) { return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys); }
+    function noApprovals(d) { return d.approvals.editor == null && d.approvals.doctrine == null; }
+    function shape(d) {
+      return d.keys().hasOnly(['authorUid', 'author', 'lang', 'cadence', 'date', 'title', 'verse', 'passage',
+          'reflection', 'prayer', 'thought', 'series', 'care', 'status', 'rev', 'approvals', 'notes', 'updatedAt'])
+        && d.lang in langs() && d.cadence in ['daily', 'weekly', 'monthly']
+        && d.date is string && d.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && d.reflection is string && d.reflection.size() <= 8000
+        && d.prayer is string && d.prayer.size() <= 3000
+        && d.thought is string && d.thought.size() <= 240
+        && d.rev is int && d.status in ['draft', 'submitted', 'changes', 'approved', 'withdrawn'];
+    }
+    function mine() { return request.auth.uid == resource.data.authorUid; }
+    function canReview(lang) { return edits(lang) || isDoctrine(); }
+
+    match /pieces/{id} {
+      allow read: if signedIn() && (
+        resource.data.authorUid == request.auth.uid || canReview(resource.data.lang) || isAdmin());
+
+      allow create: if isAuthor()
+        && request.resource.data.authorUid == request.auth.uid
+        && shape(request.resource.data)
+        && request.resource.data.status in ['draft', 'submitted']
+        && request.resource.data.rev == 1
+        && noApprovals(request.resource.data);
+
+      allow update: if signedIn() && shape(request.resource.data)
+        && request.resource.data.authorUid == resource.data.authorUid
+        && (authorEdit() || authorWithdraw() || review(id) || sendBack() || adminWithdraw());
+
+      // Admins only: permanent removal (published copies leave at the next publish).
+      allow delete: if isAdmin();
+    }
+
+    // The author writes or revises. Editing approved text sends it back for review.
+    function authorEdit() {
+      return isAuthor() && mine()
+        && resource.data.status in ['draft', 'submitted', 'changes', 'approved']
+        && request.resource.data.status in ['draft', 'submitted']
+        && noApprovals(request.resource.data)
+        && (resource.data.status != 'approved' || contentSame() == false)
+        && request.resource.data.rev == (resource.data.status == 'approved' ? resource.data.rev + 1 : resource.data.rev);
+    }
+    function authorWithdraw() {
+      return isAuthor() && mine() && request.resource.data.status == 'withdrawn' && only(['status', 'updatedAt']);
+    }
+    // A reviewer adds their own approval; the second, different approval makes it Approved.
+    function review(id) {
+      let before = resource.data;
+      let after = request.resource.data;
+      let asEditor = edits(before.lang) && after.approvals.editor == request.auth.uid && before.approvals.editor == null
+        && after.approvals.doctrine == before.approvals.doctrine;
+      let asDoctrine = isDoctrine() && after.approvals.doctrine == request.auth.uid && before.approvals.doctrine == null
+        && after.approvals.editor == before.approvals.editor;
+      let both = after.approvals.editor != null && after.approvals.doctrine != null;
+      return before.status == 'submitted' && !mine() && (asEditor || asDoctrine)
+        && after.approvals.editor != after.approvals.doctrine
+        && after.status == (both ? 'approved' : 'submitted')
+        && only(['approvals', 'status', 'notes', 'updatedAt'])
+        && (!both || slotClaimed(after, id));
+    }
+    function sendBack() {
+      return canReview(resource.data.lang) && !mine()
+        && resource.data.status in ['submitted', 'approved']
+        && request.resource.data.status == 'changes'
+        && noApprovals(request.resource.data)
+        && only(['approvals', 'status', 'notes', 'updatedAt']);
+    }
+    function adminWithdraw() {
+      return (isAdmin() || edits(resource.data.lang))
+        && request.resource.data.status == 'withdrawn' && only(['status', 'notes', 'updatedAt']);
+    }
+    // Approval must claim the piece's calendar slot in the same write batch.
+    function slotKey(d) { return d.lang + '_' + d.cadence + '_' + d.date; }
+    function slotClaimed(d, id) {
+      return getAfter(/databases/$(db)/documents/slots/$(slotKey(d))).data.pieceId == id;
+    }
+
+    // ---- calendar slots ----------------------------------------------------------
+    // Weekly pieces use their Monday as date and monthly pieces the 1st, so one
+    // key per slot. create fails if another piece already holds the slot.
+    match /slots/{key} {
+      allow read: if hasRoleDoc();
+      allow create: if signedIn()
+        && getAfter(/databases/$(db)/documents/pieces/$(request.resource.data.pieceId)).data.status == 'approved'
+        && slotKey(getAfter(/databases/$(db)/documents/pieces/$(request.resource.data.pieceId)).data) == key
+        && request.resource.data.keys().hasOnly(['pieceId']);
+      allow delete: if isAdmin() || (signedIn()
+        && getAfter(/databases/$(db)/documents/pieces/$(resource.data.pieceId)).data.status != 'approved');
+    }
+
+    // ---- audit trail (append-only) ----------------------------------------------
+    match /audit/{id} {
+      allow read: if isAdmin();
+      allow create: if hasRoleDoc() && request.resource.data.by == request.auth.uid
+        && request.resource.data.keys().hasOnly(['pieceId', 'from', 'to', 'by', 'at', 'rev']);
+    }
+  }
+}
