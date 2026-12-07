@@ -1,10 +1,12 @@
 rules_version = '2';
 // Manna Writer's Desk (ADR 0050). Readers never touch Firestore: the publisher
 // reads with a service account (IAM, not these rules) and phones read signed
-// files from GitHub. Everything here is about writers, reviewers and admins.
+// files from a neutral Firebase Hosting site. Everything here is about
+// writers, reviewers and admins.
 //
-// roles/{uid}:   { email, roles: { author, doctrine, admin: bool, editor: [langs] } }
-// invites/{email}: same `roles` map; written by admins; lets a person claim a role
+// roles/{uid}:   { email, roles: { author, admin: bool, editor: [langs], doctrine: [langs] } }
+// invites/{email}: same `roles` map; written by admins; claimed once, and the
+//                claim deletes it, so removing a person's role sticks
 // profiles/{uid}: { authorId, name, role, ministry, place }  (the public line)
 // pieces/{id}:   see PIECE below
 // slots/{lang_cadence_key}: { pieceId }  one approved piece per calendar slot
@@ -17,22 +19,30 @@ service cloud.firestore {
     function hasRoleDoc() { return signedIn() && exists(/databases/$(db)/documents/roles/$(request.auth.uid)); }
     function isAdmin() { return hasRoleDoc() && me().admin == true; }
     function isAuthor() { return hasRoleDoc() && me().author == true; }
-    function isDoctrine() { return hasRoleDoc() && me().doctrine == true; }
+    // Doctrine reviewers are per language, like editors.
+    function reviewsDoctrine(lang) { return hasRoleDoc() && me().doctrine is list && lang in me().doctrine; }
     function edits(lang) { return hasRoleDoc() && lang in me().editor; }
 
     // ---- roles and invites -------------------------------------------------
     match /invites/{email} {
       allow read: if isAdmin() || (signedIn() && request.auth.token.email == email);
       allow write: if isAdmin();
+      // The invitee deletes it in the same batch that creates their roles doc.
+      allow delete: if signedIn() && request.auth.token.email == email
+        && request.auth.token.email_verified == true
+        && !exists(/databases/$(db)/documents/roles/$(request.auth.uid))
+        && existsAfter(/databases/$(db)/documents/roles/$(request.auth.uid));
     }
     match /roles/{uid} {
       allow read: if signedIn() && (request.auth.uid == uid || isAdmin());
       allow write: if isAdmin();
-      // A newly signed-in person claims exactly the roles an admin invited them to.
+      // A newly signed-in person claims exactly the roles an admin invited them
+      // to, and consumes the invite in the same batch: an invite works once.
       allow create: if signedIn() && request.auth.uid == uid
         && request.auth.token.email_verified == true
         && request.resource.data.email == request.auth.token.email
         && exists(/databases/$(db)/documents/invites/$(request.auth.token.email))
+        && !existsAfter(/databases/$(db)/documents/invites/$(request.auth.token.email))
         && request.resource.data.roles == get(/databases/$(db)/documents/invites/$(request.auth.token.email)).data.roles
         && request.resource.data.keys().hasOnly(['email', 'roles']);
     }
@@ -79,7 +89,7 @@ service cloud.firestore {
         && d.rev is int && d.status in ['draft', 'submitted', 'changes', 'approved', 'withdrawn'];
     }
     function mine() { return request.auth.uid == resource.data.authorUid; }
-    function canReview(lang) { return edits(lang) || isDoctrine(); }
+    function canReview(lang) { return edits(lang) || reviewsDoctrine(lang); }
 
     match /pieces/{id} {
       allow read: if signedIn() && (
@@ -118,7 +128,7 @@ service cloud.firestore {
       let after = request.resource.data;
       let asEditor = edits(before.lang) && after.approvals.editor == request.auth.uid && before.approvals.editor == null
         && after.approvals.doctrine == before.approvals.doctrine;
-      let asDoctrine = isDoctrine() && after.approvals.doctrine == request.auth.uid && before.approvals.doctrine == null
+      let asDoctrine = reviewsDoctrine(before.lang) && after.approvals.doctrine == request.auth.uid && before.approvals.doctrine == null
         && after.approvals.editor == before.approvals.editor;
       let both = after.approvals.editor != null && after.approvals.doctrine != null;
       return before.status == 'submitted' && !mine() && (asEditor || asDoctrine)
@@ -161,7 +171,7 @@ service cloud.firestore {
     match /audit/{id} {
       allow read: if isAdmin();
       allow create: if hasRoleDoc() && request.resource.data.by == request.auth.uid
-        && request.resource.data.keys().hasOnly(['pieceId', 'from', 'to', 'by', 'at', 'rev']);
+        && request.resource.data.keys().hasOnly(['pieceId', 'from', 'to', 'by', 'at', 'rev', 'lang', 'date']);
     }
   }
 }

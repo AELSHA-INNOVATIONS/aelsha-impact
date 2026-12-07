@@ -17,13 +17,14 @@ const PIECE = {
   approvals: { editor: null, doctrine: null }, notes: '', updatedAt: 1,
 };
 const ROLES = {
-  writer: { author: true, doctrine: false, admin: false, editor: [] },
-  writer2: { author: true, doctrine: false, admin: false, editor: [] },
-  taEditor: { author: false, doctrine: false, admin: false, editor: ['ta'] },
-  enEditor: { author: false, doctrine: false, admin: false, editor: ['en'] },
-  doctrine: { author: false, doctrine: true, admin: false, editor: [] },
-  editorDoctrine: { author: false, doctrine: true, admin: false, editor: ['ta'] },
-  admin: { author: false, doctrine: false, admin: true, editor: [] },
+  writer: { author: true, doctrine: [], admin: false, editor: [] },
+  writer2: { author: true, doctrine: [], admin: false, editor: [] },
+  taEditor: { author: false, doctrine: [], admin: false, editor: ['ta'] },
+  enEditor: { author: false, doctrine: [], admin: false, editor: ['en'] },
+  doctrine: { author: false, doctrine: ['ta'], admin: false, editor: [] },
+  enDoctrine: { author: false, doctrine: ['en'], admin: false, editor: [] },
+  editorDoctrine: { author: false, doctrine: ['ta'], admin: false, editor: ['ta'] },
+  admin: { author: false, doctrine: [], admin: true, editor: [] },
 };
 const as = (uid) => env.authenticatedContext(uid, { email: `${uid}@example.org`, email_verified: true }).firestore();
 const seed = (fn) => env.withSecurityRulesDisabled((c) => fn(c.firestore()));
@@ -38,13 +39,59 @@ beforeEach(async () => {
   for (const [uid, roles] of Object.entries(ROLES)) await put(`roles/${uid}`, { email: `${uid}@example.org`, roles });
 });
 
-test('an invited person claims exactly the invited roles, nothing more', async () => {
+const newcomer = () => env.authenticatedContext('new', { email: 'new@example.org', email_verified: true }).firestore();
+function claim(db, roles, { consume = true } = {}) {
+  const b = writeBatch(db);
+  b.set(doc(db, 'roles/new'), { email: 'new@example.org', roles });
+  if (consume) b.delete(doc(db, 'invites/new@example.org'));
+  return b.commit();
+}
+
+test('an invited person claims exactly the invited roles, nothing more, and the claim uses up the invite', async () => {
   await put('invites/new@example.org', { roles: ROLES.writer });
-  const db = env.authenticatedContext('new', { email: 'new@example.org', email_verified: true }).firestore();
-  await assertFails(setDoc(doc(db, 'roles/new'), { email: 'new@example.org', roles: { ...ROLES.writer, admin: true } }));
-  await assertSucceeds(setDoc(doc(db, 'roles/new'), { email: 'new@example.org', roles: ROLES.writer }));
+  const db = newcomer();
+  await assertFails(claim(db, { ...ROLES.writer, admin: true }));
+  await assertFails(claim(db, ROLES.writer, { consume: false })); // must consume the invite
+  await assertSucceeds(claim(db, ROLES.writer));
+  let invite;
+  await seed(async (d) => { invite = (await getDoc(doc(d, 'invites/new@example.org'))).exists(); });
+  assert(invite === false);
   const stranger = env.authenticatedContext('x', { email: 'x@example.org', email_verified: true }).firestore();
   await assertFails(setDoc(doc(stranger, 'roles/x'), { email: 'x@example.org', roles: ROLES.writer }));
+});
+
+test('removing a person sticks: no invite is left to claim again', async () => {
+  await put('invites/new@example.org', { roles: ROLES.writer });
+  await assertSucceeds(claim(newcomer(), ROLES.writer));
+  await assertSucceeds(deleteDoc(doc(as('admin'), 'roles/new')));
+  await assertFails(claim(newcomer(), ROLES.writer));
+  await assertFails(setDoc(doc(newcomer(), 'roles/new'), { email: 'new@example.org', roles: ROLES.writer }));
+});
+
+test('admins delete invites and roles; nobody else does, and nobody deletes another person\'s invite', async () => {
+  await put('invites/new@example.org', { roles: ROLES.writer });
+  await put('invites/other@example.org', { roles: ROLES.writer });
+  await assertFails(deleteDoc(doc(as('writer'), 'invites/other@example.org')));
+  await assertFails(deleteDoc(doc(newcomer(), 'invites/new@example.org'))); // only together with the claim
+  await assertFails(deleteDoc(doc(as('writer'), 'roles/writer2')));
+  const db = as('admin');
+  const b = writeBatch(db);
+  b.delete(doc(db, 'roles/writer2'));
+  b.delete(doc(db, 'invites/writer2@example.org'));
+  await assertSucceeds(b.commit());
+  await assertSucceeds(deleteDoc(doc(db, 'invites/new@example.org')));
+});
+
+test('doctrine reviewers are per language', async () => {
+  await put('pieces/p1', { ...PIECE, status: 'submitted' });
+  await assertSucceeds(getDoc(doc(as('doctrine'), 'pieces/p1')));
+  await assertFails(getDoc(doc(as('enDoctrine'), 'pieces/p1')));
+  await assertFails(updateDoc(doc(as('enDoctrine'), 'pieces/p1'), { 'approvals.doctrine': 'enDoctrine' }));
+  await assertFails(updateDoc(doc(as('enDoctrine'), 'pieces/p1'), { status: 'changes', notes: 'x' }));
+  await assertSucceeds(updateDoc(doc(as('doctrine'), 'pieces/p1'), { 'approvals.doctrine': 'doctrine' }));
+  // an old boolean doctrine role grants nothing
+  await put('roles/legacy', { email: 'legacy@example.org', roles: { ...ROLES.writer, author: false, doctrine: true } });
+  await assertFails(getDoc(doc(as('legacy'), 'pieces/p1')));
 });
 
 test('writers create their own drafts only, never approved ones', async () => {

@@ -65,3 +65,17 @@ test('weekly pieces start on Monday and monthly ones on the 1st', () => {
   assert.deepEqual(validate(good({ cadence: 'monthly', date: '2027-02-01' })), []);
   assert.deepEqual(validate(good({ cadence: 'daily', date: '2027-01-05' })), []);
 });
+
+test('series is optional plain text of at most 60 characters', () => {
+  assert.deepEqual(validate(good({ series: 'Psalms of trust' })), []);
+  assert.deepEqual(validate(good({ series: '' })), []);
+  assert.deepEqual(validate(good({ lang: 'ta', reflection: 'அமைதி'.repeat(400), prayer: 'ஜெபம்'.repeat(60), series: 'ந'.repeat(60) })), []);
+  assert.match(validate(good({ series: 'x'.repeat(61) })).join(), /series: at most 60 characters/);
+  assert.match(validate(good({ series: 'see www.example.org' })).join(), /series: no web links/);
+  assert.match(validate(good({ series: '<i>Trust</i>' })).join(), /series: no HTML/);
+  assert.match(validate(good({ series: 'mail me@x.org' })).join(), /series: no email/);
+  assert.match(validate(good({ series: 'call +91 98400 12345' })).join(), /series: no phone/);
+  assert.match(validate(good({ series: '\u202eevil' })).join(), /series: contains hidden/);
+  assert.match(validate(good({ series: 'a\nb' })).join(), /series: one line only/);
+  assert.match(validate(good({ series: 42 })).join(), /series: plain text/);
+});

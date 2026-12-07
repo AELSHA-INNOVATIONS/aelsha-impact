@@ -3,11 +3,14 @@
 # the founder steps in desk/README.md ("Publisher: one-time setup").
 #
 # Reads approved pieces from the Desk's Firestore (project aelsha-manna), signs them and deploys the whole
-# files site to aelsha-manna's own Firebase Hosting: https://aelsha-manna.web.app/manna/<lang>/... Every
+# files site to a neutral Hosting site inside aelsha-manna (never the default aelsha-manna.web.app; the
+# host name must not reveal Aelsha or Manna, ADR 0008): https://<MANNA_FILES_SITE>.web.app/manna/<lang>/... Every
 # deploy replaces the whole release, so withdrawn and deleted pieces leave with no public history.
 # Keyless: Workload Identity Federation, no JSON key. The only secret is the signing key.
 #
-# Repo variables: MANNA_WIF_PROVIDER, MANNA_SERVICE_ACCOUNT, MANNA_KEY_ID (optional, default k1),
+# Repo variables: MANNA_WIF_PROVIDER, MANNA_SERVICE_ACCOUNT, MANNA_FILES_SITE (neutral site id, e.g. leafline-files),
+#                 MANNA_FILES_BASE_URL (https://<site>.web.app: unchanged files keep their bytes),
+#                 MANNA_KEY_ID (optional, default k1),
 #                 MANNA_DESK_DIR (optional, default desk: the folder holding publish/ and web/js/format.js)
 # Repo secret:    MANNA_SIGNING_KEY (PKCS#8 PEM, EC P-256)
 name: Manna publish
@@ -27,7 +30,7 @@ concurrency:
 
 jobs:
   publish:
-    if: vars.MANNA_WIF_PROVIDER != '' && vars.MANNA_SERVICE_ACCOUNT != ''
+    if: vars.MANNA_WIF_PROVIDER != '' && vars.MANNA_SERVICE_ACCOUNT != '' && vars.MANNA_FILES_SITE != ''
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:
@@ -61,6 +64,8 @@ jobs:
           GOOGLE_OAUTH_ACCESS_TOKEN: ${{ steps.gcp.outputs.access_token }}
           MANNA_SIGNING_KEY: ${{ secrets.MANNA_SIGNING_KEY }}
           MANNA_KEY_ID: ${{ vars.MANNA_KEY_ID || 'k1' }}
+          MANNA_FILES_SITE: ${{ vars.MANNA_FILES_SITE }}
+          MANNA_FILES_BASE_URL: ${{ vars.MANNA_FILES_BASE_URL }}
         run: node publish/run.mjs "$RUNNER_TEMP/manna-site"
 
       # An empty build would deploy an empty site and wipe Manna from every phone's next refresh.
@@ -73,6 +78,9 @@ jobs:
             exit 1
           fi
 
-      - name: Deploy to aelsha-manna Hosting (replaces the whole release)
+      # firebase.json names the site ("hosting": {"site": ...}); --only hosting:<site> says it again.
+      - name: Deploy to the neutral files site (replaces the whole release)
         working-directory: ${{ runner.temp }}/manna-site
-        run: npx --yes firebase-tools@15.38.1 deploy --only hosting --project aelsha-manna --non-interactive
+        env:
+          MANNA_FILES_SITE: ${{ vars.MANNA_FILES_SITE }}
+        run: npx --yes firebase-tools@15.38.1 deploy --only "hosting:$MANNA_FILES_SITE" --project aelsha-manna --non-interactive

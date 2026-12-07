@@ -1,6 +1,9 @@
 // Manna publisher (ADR 0049, 0050): reads approved pieces from the Desk's
 // Firestore, signs them with buildFiles() and writes a complete Firebase
-// Hosting site for the files host (https://aelsha-manna.web.app/manna/...).
+// Hosting site for the files host: a neutral Hosting site inside the
+// aelsha-manna project (https://<MANNA_FILES_SITE>.web.app/manna/...), never
+// the project's default site, so the host name reveals neither Aelsha nor
+// Manna (ADR 0008).
 // Every run builds the whole site, and every deploy replaces the whole
 // release, so withdrawn and deleted pieces leave with no public history.
 //
@@ -11,6 +14,9 @@
 //   MANNA_SIGNING_KEY          PKCS#8 PEM, EC P-256. Never logged, never written to disk.
 //   MANNA_KEY_ID               key id in the envelope (default k1)
 //   MANNA_FIRESTORE_PROJECT    Firestore project (default aelsha-manna)
+//   MANNA_FILES_SITE           Hosting site id of the files host, e.g. leafline-files (required)
+//   MANNA_FILES_BASE_URL       optional, e.g. https://leafline-files.web.app: the deployed files are
+//                              read first, so unchanged files keep their exact bytes (no re-download)
 //
 // Node built-ins only (fetch, crypto, fs).
 
@@ -18,17 +24,29 @@ import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createPrivateKey } from 'node:crypto';
-import { buildFiles } from './build.mjs';
+import { buildFiles, buildPayloads, toMs } from './build.mjs';
 
 const FIRESTORE = 'https://firestore.googleapis.com/v1';
 const KEEP_WITHDRAWN_DAYS = 60; // phones cache at most 60 days (ADR 0049)
 const PUBLIC_ID = /^[A-Za-z0-9]{1,40}$/;
 
+// A files site id must be neutral: no Aelsha, Manna, Bible or church meaning
+// (site ids are permanent and are the host name phones see).
+const SITE_ID = /^[a-z0-9][a-z0-9-]{4,28}[a-z0-9]$/;
+const NOT_NEUTRAL = /aelsha|manna|bible|church|gospel|jesus|christ|faith|pray|scripture|devotion|sermon|pastor/;
+export function checkSiteId(site) {
+  if (!site) throw new Error('MANNA_FILES_SITE is not set (the neutral Hosting site id, e.g. leafline-files)');
+  if (!SITE_ID.test(site)) throw new Error('MANNA_FILES_SITE must be a Hosting site id: 6-30 lowercase letters, digits and dashes');
+  if (NOT_NEUTRAL.test(site)) throw new Error('MANNA_FILES_SITE must be neutral: no Aelsha, Manna, Bible or church words');
+  return site;
+}
+
 // Firebase Hosting config for the files site. Short cache so a withdrawal
 // reaches phones within minutes of a publish; no redirects (the app treats a
 // redirect as a failure).
-export const FILES_SITE_CONFIG = {
+export const filesSiteConfig = (site) => ({
   hosting: {
+    site,
     public: 'public',
     ignore: ['**/.*'],
     cleanUrls: false,
@@ -48,7 +66,7 @@ export const FILES_SITE_CONFIG = {
       },
     ],
   },
-};
+});
 
 /** Firestore REST Value -> plain JS value. */
 export function decodeValue(v) {
@@ -98,23 +116,51 @@ export async function readDesk({ fetchFn, project, token, now }) {
   const cutoffMs = now.getTime() - KEEP_WITHDRAWN_DAYS * 86400000;
   const cutoffDate = new Date(cutoffMs).toISOString().slice(0, 10);
 
-  // Two different approvals are required; the rules enforce it, this checks again.
+  // buildFiles checks status, both approvals, two different people and
+  // neither the author again, and reports what it skips.
   const pieces = approved
-    .filter((d) => PUBLIC_ID.test(d.docId) && d.approvals?.editor && d.approvals?.doctrine && d.approvals.editor !== d.approvals.doctrine)
+    .filter((d) => PUBLIC_ID.test(d.docId))
     .map((d) => ({ ...d, id: publicId(d.lang, d.docId) }));
 
-  const withdrawn = new Set();
+  // { id, lang, at, month }: `at` and `month` let buildFiles date the change.
+  const withdrawn = new Map();
+  const add = (lang, docId, at, date) => {
+    const id = publicId(lang, docId);
+    const w = { id, lang, at, month: typeof date === 'string' && /^\d{4}-\d{2}/.test(date) ? date.slice(0, 7) : null };
+    const had = withdrawn.get(id);
+    if (!had || had.at < at) withdrawn.set(id, w);
+  };
   for (const d of withdrawnDocs) {
-    if (PUBLIC_ID.test(d.docId) && typeof d.date === 'string' && d.date >= cutoffDate) withdrawn.add(publicId(d.lang, d.docId));
+    if (PUBLIC_ID.test(d.docId) && typeof d.date === 'string' && d.date >= cutoffDate) add(d.lang, d.docId, toMs(d.updatedAt), d.date);
   }
-  // A deleted piece no longer says which language it was in, so its id is
-  // listed under every language that has pieces, for the cache window only.
+  // A deletion's audit entry carries the piece's lang and date. Older entries
+  // without them list the id under every language that has pieces.
   const langs = new Set([...approved, ...withdrawnDocs].map((d) => d.lang));
   for (const a of deletes) {
     if (!PUBLIC_ID.test(a.pieceId ?? '') || !(Number(a.at) >= cutoffMs)) continue;
-    for (const lang of langs) withdrawn.add(publicId(lang, a.pieceId));
+    if (typeof a.date === 'string' && a.date < cutoffDate) continue;
+    for (const lang of typeof a.lang === 'string' ? [a.lang] : langs) add(lang, a.pieceId, toMs(a.at), a.date);
   }
-  return { pieces, withdrawn: [...withdrawn].sort() };
+  return { pieces, withdrawn: [...withdrawn.values()].sort((x, y) => x.id.localeCompare(y.id)) };
+}
+
+/** The deployed files, by path; a missing or unreadable file is just left out. */
+export async function readDeployed({ fetchFn, baseUrl, paths, log }) {
+  const previous = new Map();
+  if (!baseUrl) return previous;
+  const base = baseUrl.replace(/\/+$/, '');
+  if (!/^https:\/\/[a-z0-9.-]+$/.test(base)) throw new Error('MANNA_FILES_BASE_URL must be https://<host> with no path');
+  let missing = 0;
+  await Promise.all(paths.map(async (path) => {
+    try {
+      const res = await fetchFn(`${base}/${path}`, { method: 'GET', redirect: 'error', cache: 'no-store' });
+      if (res.ok) previous.set(path, await res.text()); else missing++;
+    } catch {
+      missing++;
+    }
+  }));
+  log(`read ${previous.size} deployed files (${missing} new or unreadable)`);
+  return previous;
 }
 
 /** Writes outDir/public/... and outDir/firebase.json. Returns the counts. */
@@ -134,12 +180,16 @@ export async function run({ env, fetchFn = fetch, outDir, now = new Date(), log 
   }
   const project = env.MANNA_FIRESTORE_PROJECT || 'aelsha-manna';
   const keyId = env.MANNA_KEY_ID || 'k1';
+  const site = checkSiteId(env.MANNA_FILES_SITE);
 
   const { pieces, withdrawn } = await readDesk({ fetchFn, project, token, now });
+  const paths = [...buildPayloads(pieces, { now, withdrawn }).payloads.keys()];
+  const previous = await readDeployed({ fetchFn, baseUrl: env.MANNA_FILES_BASE_URL, paths, log });
   let built;
   try {
-    built = buildFiles(pieces, { now, keyId, privateKeyPem: pem, withdrawn });
-  } catch {
+    built = buildFiles(pieces, { now, keyId, privateKeyPem: pem, withdrawn, previous });
+  } catch (e) {
+    if (e.code === 'MANNA_TOO_BIG') throw e; // names the language and month, no key material
     throw new Error('Signing failed (check MANNA_SIGNING_KEY)');
   }
   const { files, skipped } = built;
@@ -155,7 +205,7 @@ export async function run({ env, fetchFn = fetch, outDir, now = new Date(), log 
     await mkdir(dirname(target), { recursive: true });
     await writeFile(target, text);
   }
-  await writeFile(join(out, 'firebase.json'), JSON.stringify(FILES_SITE_CONFIG, null, 2) + '\n');
+  await writeFile(join(out, 'firebase.json'), JSON.stringify(filesSiteConfig(site), null, 2) + '\n');
 
   for (const s of skipped) log(`skipped ${s.id}: ${s.problems.join('; ')}`);
   log(`built ${files.size} files from ${pieces.length} approved pieces; ${withdrawn.length} withdrawn ids; ${skipped.length} skipped`);

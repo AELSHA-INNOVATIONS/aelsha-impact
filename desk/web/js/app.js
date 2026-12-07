@@ -50,8 +50,8 @@ async function loadFirebase() {
 const ref = (path) => fb.doc(db, path);
 const now = () => Date.now();
 
-async function audit(pieceId, from, to, rev) {
-  await fb.addDoc(fb.collection(db, 'audit'), { pieceId, from, to, by: user.uid, at: now(), rev });
+async function audit(pieceId, from, to, rev, extra = {}) {
+  await fb.addDoc(fb.collection(db, 'audit'), { pieceId, from, to, by: user.uid, at: now(), rev, ...extra });
 }
 
 // ---- start -------------------------------------------------------------------------
@@ -83,14 +83,21 @@ function showSignIn() {
 
 async function loadRoles() {
   const mine = await fb.getDoc(ref(`roles/${user.uid}`));
-  if (mine.exists()) { roles = mine.data().roles; return; }
+  if (mine.exists()) { roles = normRoles(mine.data().roles); return; }
   const invite = await fb.getDoc(ref(`invites/${user.email}`)).catch(() => null);
   if (!invite?.exists()) { roles = null; return; }
-  await fb.setDoc(ref(`roles/${user.uid}`), { email: user.email, roles: invite.data().roles });
-  roles = invite.data().roles;
+  // Claiming uses up the invite (the rules require both in one batch), so a
+  // person an admin removes cannot claim the role again.
+  const b = fb.writeBatch(db);
+  b.set(ref(`roles/${user.uid}`), { email: user.email, roles: invite.data().roles });
+  b.delete(ref(`invites/${user.email}`));
+  await b.commit();
+  roles = normRoles(invite.data().roles);
 }
+// editor and doctrine are lists of languages; anything else grants nothing.
+const normRoles = (r) => ({ ...r, editor: Array.isArray(r.editor) ? r.editor : [], doctrine: Array.isArray(r.doctrine) ? r.doctrine : [] });
 
-const isReviewer = () => roles.doctrine || roles.editor.length > 0;
+const isReviewer = () => roles.doctrine.length > 0 || roles.editor.length > 0;
 
 function buildNav() {
   const tabs = [];
@@ -248,7 +255,7 @@ async function withdraw(id, p, back) {
 
 // ---- review ------------------------------------------------------------------------------
 async function viewReview() {
-  const langs = roles.doctrine ? LANGS : roles.editor;
+  const langs = LANGS.filter((l) => roles.editor.includes(l) || roles.doctrine.includes(l));
   const docs = [];
   for (const l of langs) {
     const q = fb.query(fb.collection(db, 'pieces'), fb.where('lang', '==', l), fb.where('status', '==', 'submitted'), fb.orderBy('date'));
@@ -257,7 +264,7 @@ async function viewReview() {
   const mineToDo = docs.filter((d) => {
     const p = d.data(); const a = p.approvals;
     if (p.authorUid === user.uid || a.editor === user.uid || a.doctrine === user.uid) return false;
-    return (roles.editor.includes(p.lang) && !a.editor) || (roles.doctrine && !a.doctrine);
+    return (roles.editor.includes(p.lang) && !a.editor) || (roles.doctrine.includes(p.lang) && !a.doctrine);
   });
   show(h('h1', {}, 'Waiting for review'),
     mineToDo.length ? null : h('p', { class: 'muted' }, 'Nothing waiting. Thank you.'),
@@ -266,7 +273,7 @@ async function viewReview() {
 
 function reviewCard(id, p) {
   const asEditor = roles.editor.includes(p.lang) && !p.approvals.editor && p.approvals.doctrine !== user.uid;
-  const asDoctrine = roles.doctrine && !p.approvals.doctrine && p.approvals.editor !== user.uid;
+  const asDoctrine = roles.doctrine.includes(p.lang) && !p.approvals.doctrine && p.approvals.editor !== user.uid;
   const notes = h('textarea', { placeholder: 'Notes for the writer (kind and specific)' });
   const checks = ['Verse read in context; the point stands in the KJV / O.V. wording', 'Quotes only from the app\'s Bibles, or references', 'Nothing from the "never" list; no fear or shame', 'Story has consent or cannot be identified']
     .map((t) => h('label', {}, h('input', { type: 'checkbox' }), ' ', t));
@@ -322,12 +329,33 @@ async function viewCalendar() {
 // ---- admin ------------------------------------------------------------------------------------
 async function viewAdmin() {
   const email = h('input', { type: 'email', placeholder: 'their Google email' });
-  const boxes = { author: h('input', { type: 'checkbox', checked: true }), doctrine: h('input', { type: 'checkbox' }), admin: h('input', { type: 'checkbox' }) };
-  const edLangs = LANGS.map((l) => h('label', {}, h('input', { type: 'checkbox', value: l }), ' ', LANG_NAMES[l]));
+  const boxes = { author: h('input', { type: 'checkbox', checked: true }), admin: h('input', { type: 'checkbox' }) };
+  const langBoxes = () => LANGS.map((l) => h('label', {}, h('input', { type: 'checkbox', value: l }), ' ', LANG_NAMES[l]));
+  const edLangs = langBoxes();
+  const docLangs = langBoxes();
+  const picked = (list) => list.filter((x) => x.querySelector('input').checked).map((x) => x.querySelector('input').value);
   const invite = async () => {
     const e = email.value.trim().toLowerCase(); if (!e) return;
-    const r = { author: boxes.author.checked, doctrine: boxes.doctrine.checked, admin: boxes.admin.checked, editor: edLangs.filter((x) => x.querySelector('input').checked).map((x) => x.querySelector('input').value) };
+    const r = { author: boxes.author.checked, admin: boxes.admin.checked, editor: picked(edLangs), doctrine: picked(docLangs) };
     await fb.setDoc(ref(`invites/${e}`), { roles: r }); alert(`Invited ${e}. They sign in with that Google account.`); viewAdmin();
+  };
+  const describe = (r) => { const n = normRoles(r); return [n.author && 'writer', n.admin && 'admin', n.editor.length && `editor: ${n.editor.join(', ')}`, n.doctrine.length && `doctrine: ${n.doctrine.join(', ')}`].filter(Boolean).join(' · ') || 'no roles'; };
+  // Removing a person deletes their roles and any invite for their email, so it sticks.
+  const remove = async (uid, e) => {
+    if (!confirm(`Remove ${e} from the Desk? Their pieces stay; they can no longer sign in to work.`)) return;
+    const b = fb.writeBatch(db);
+    if (uid) b.delete(ref(`roles/${uid}`));
+    b.delete(ref(`invites/${e}`));
+    await b.commit(); viewAdmin();
+  };
+  const people = h('div');
+  const loadPeople = async () => {
+    const [rs, inv] = await Promise.all([fb.getDocs(fb.collection(db, 'roles')), fb.getDocs(fb.collection(db, 'invites'))]);
+    people.replaceChildren(
+      ...rs.docs.map((d) => h('div', { class: 'row' }, `${d.data().email} (${describe(d.data().roles)})`,
+        d.id !== user.uid && h('button', { class: 'danger', onclick: () => remove(d.id, d.data().email) }, 'Remove'))),
+      ...inv.docs.map((d) => h('div', { class: 'row' }, `${d.id} (invited, ${describe(d.data().roles)})`,
+        h('button', { class: 'secondary', onclick: () => remove(null, d.id) }, 'Cancel invite'))));
   };
   const lang = h('select', {}, ...LANGS.map((l) => h('option', { value: l }, LANG_NAMES[l])));
   const list = h('div');
@@ -342,19 +370,23 @@ async function viewAdmin() {
   lang.onchange = load;
   show(h('h1', {}, 'Admin'),
     h('div', { class: 'card' }, h('h2', {}, 'Invite someone'), email,
-      h('label', {}, boxes.author, ' Writer'), h('label', {}, boxes.doctrine, ' Doctrine reviewer'), h('label', {}, boxes.admin, ' Admin'),
-      h('p', { class: 'muted' }, 'Language editor for:'), ...edLangs, h('p', {}, h('button', { class: 'primary', onclick: invite }, 'Send invite'))),
+      h('label', {}, boxes.author, ' Writer'), h('label', {}, boxes.admin, ' Admin'),
+      h('p', { class: 'muted' }, 'Language editor for:'), ...edLangs,
+      h('p', { class: 'muted' }, 'Doctrine reviewer for:'), ...docLangs, h('p', {}, h('button', { class: 'primary', onclick: invite }, 'Send invite'))),
+    h('div', { class: 'card' }, h('h2', {}, 'People'), people),
     h('div', { class: 'card' }, h('h2', {}, 'Publish now'), h('p', {}, 'Pieces go out twice a day. To publish or remove something at once, open the publisher on GitHub and press "Run workflow".'),
       h('a', { href: PUBLISH_WORKFLOW_URL, target: '_blank', rel: 'noopener' }, 'Open the publisher')),
     h('div', { class: 'card' }, h('h2', {}, 'All pieces'), h('p', { class: 'muted' }, 'Withdraw takes a piece off phones at their next refresh. Delete permanently also erases it from the Desk.'), lang, list));
   load();
+  loadPeople();
 }
 
 async function removeForever(id, p, back) {
   if (!confirm(`Delete "${p.title}" permanently? This cannot be undone.`)) return;
   if (p.status !== 'withdrawn') await withdraw(id, { ...p }, () => {});
   await fb.deleteDoc(ref(`pieces/${id}`));
-  await audit(id, 'withdrawn', 'deleted', p.rev);
+  // lang and date let the publisher list the id as withdrawn in the right language.
+  await audit(id, 'withdrawn', 'deleted', p.rev, { lang: p.lang, date: p.date });
   back();
 }
 

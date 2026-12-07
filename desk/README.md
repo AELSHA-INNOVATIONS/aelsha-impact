@@ -8,7 +8,7 @@ Free to run on Firebase Spark. Where things live (decided 7 Dec):
 | --- | --- |
 | The Desk pages (`web/`) | Moving to the private aelsha.in site repo, served at **aelsha.in/manna/desk/** from that site's Firebase Hosting |
 | Desk sign-in and data (Auth, Firestore, `firestore.rules`) | Firebase project `aelsha-manna` |
-| Signed files the app reads | `aelsha-manna`'s own Hosting, neutral default host: `https://aelsha-manna.web.app/manna/<lang>/index.json` and `/manna/<lang>/<yyyy-mm>.json`. Never an aelsha.in host |
+| Signed files the app reads | A **neutral Hosting site** inside `aelsha-manna` (repo variable `MANNA_FILES_SITE`, for example `leafline-files`): `https://<site>.web.app/manna/<lang>/index.json` and `/manna/<lang>/<yyyy-mm>.json`. Never the project's default `aelsha-manna.web.app` and never an aelsha.in host: the host name must not reveal Aelsha or Manna (ADR 0008) |
 | Publisher (`publish/run.mjs` + workflow) | Twice-daily GitHub Action; which repo runs it (a small public one or the private site repo) is still open, and it works in either |
 
 Every publish builds the whole files site and replaces the whole Hosting release, so a withdrawn or deleted piece leaves with no public history (phones also delete withdrawn ids at their next refresh).
@@ -17,11 +17,11 @@ Every publish builds the whole files site and replaces the whole Hosting release
 | Path | What | Status |
 | --- | --- | --- |
 | `web/js/format.js` | The piece format rules (lengths per script, references, plain text). Used by the Desk pages, the publisher and the check | Done |
-| `publish/build.mjs` | Turns approved pieces into signed `manna/<lang>/<yyyy-mm>.json` and `index.json` (ECDSA P-256 envelopes) | Done |
+| `publish/build.mjs` | Turns approved pieces into signed `manna/<lang>/<yyyy-mm>.json` and `index.json` (ECDSA P-256 envelopes). Checks again that each piece is approved by two different people, neither the author. Fails the run if a file would pass 256 KB | Done |
 | `publish/run.mjs` | Reads approved pieces, withdrawn pieces and recent deletions from Firestore (REST, access token), signs with `build.mjs`, writes `site/public/manna/...`, a blank `site/public/index.html` and the files site's `site/firebase.json`. Node built-ins only | Done |
-| `publish/manna-publish.yml.example` | Workflow template: twice daily + "Run workflow", keyless sign-in, build, zero-files watchdog, `firebase deploy --only hosting --project aelsha-manna` | Template; copy into `.github/workflows/` after the setup below |
+| `publish/manna-publish.yml.example` | Workflow template: twice daily + "Run workflow", keyless sign-in, build, zero-files watchdog, `firebase deploy --only hosting:$MANNA_FILES_SITE --project aelsha-manna` | Template; copy into `.github/workflows/` after the setup below |
 | `web/` | The Desk pages: sign-in, my public line, my pieces and the editor (live counts, preview, next free date), review (two approvals, checklist, send back), calendar, admin (invites, withdraw, delete permanently). Plain HTML and JS modules, Firebase SDK from Google's CDN | Done; tested end to end on the emulators |
-| `firestore.rules` + tests | Invites, roles, two approvals, calendar slots, locked approved text, admin withdraw and delete | Done (12 emulator tests) |
+| `firestore.rules` + tests | Invites, roles, two approvals, calendar slots, locked approved text, admin withdraw and delete | Done (15 emulator tests) |
 
 ## Signed file envelope
 ```json
@@ -34,10 +34,16 @@ The app pins the public key, verifies `sig` against the exact `payload` bytes, t
 - `npm ci && npm run test:rules`: security rules on the Firestore emulator (needs Java).
 - `test/e2e-smoke.cjs`: the whole Desk in a browser on the emulators (see the file's header).
 
-Public piece ids are `<lang>-<Firestore id>`. `index.json` lists withdrawn ids whose date is within the last 60 days (the phones' cache window) and, for pieces deleted in the last 60 days, the id under every language (a deleted piece no longer says its language).
+Public piece ids are `<lang>-<Firestore id>`. `index.json` lists withdrawn ids whose date is within the last 60 days (the phones' cache window) and pieces deleted in the last 60 days (the deletion's audit entry keeps the piece's language and date; older entries without them are listed under every language).
+
+`generated` in each file is the newest change it contains (the latest `updatedAt` of its pieces and the latest withdrawal or deletion in that language), not the time of the run, so an unchanged month gives the same payload every run. With `MANNA_FILES_BASE_URL` set, the publisher reads the deployed files first and keeps an unchanged file's exact bytes (signatures are randomised), so phones download nothing new; when a file changed but its `generated` would not move forward, it becomes one second after the deployed one, so the phones' rollback guard accepts it.
+
+Size: a signed file may not exceed 256 KB (262144 bytes), the app's limit, and the app reads no split files. The publisher stops with an error naming the language and month instead (about 10 KB per Indic piece at the upper length limits, so about 25 such pieces fill a month: settle the cap in ADR 0049 before daily Indic pieces launch).
+
+Roles: `editor` and `doctrine` are lists of languages (`doctrine: ['ta']` reviews Tamil doctrine only). Claiming an invite deletes it, so "Remove" on the Admin page (which deletes the role and any invite) sticks.
 
 ## Config files
-- `firebase.json`: Firestore rules and indexes plus the auth and Firestore emulators. **No hosting on purpose**: `aelsha-manna`'s Hosting holds the signed files, and only the publisher deploys it. From here only ever run `npx firebase deploy --only firestore --project aelsha-manna`.
+- `firebase.json`: Firestore rules and indexes plus the auth and Firestore emulators. **No hosting on purpose**: the neutral files site in `aelsha-manna` holds the signed files, and only the publisher deploys it. From here only ever run `npx firebase deploy --only firestore --project aelsha-manna`.
 - `firebase.local.json`: the same plus a local Hosting emulator for `web/` with the production headers, for development and `test/e2e-smoke.cjs`.
 
 ## Run it locally
@@ -93,13 +99,20 @@ gcloud iam service-accounts add-iam-policy-binding $SA --project $PROJECT \
   --role=roles/iam.workloadIdentityUser \
   --member="principalSet://iam.googleapis.com/projects/$PROJECT_NUMBER/locations/global/workloadIdentityPools/github/attribute.repository/$REPO"
 
-# 3. Values for the repo (Settings > Secrets and variables > Actions > Variables)
+# 3. The neutral files site. Site ids are permanent and are the host name phones see:
+#    pick one with no Aelsha, Manna, Bible or church meaning (example: leafline-files).
+SITE=leafline-files
+firebase hosting:sites:create $SITE --project $PROJECT
+
+# 4. Values for the repo (Settings > Secrets and variables > Actions > Variables)
 echo "MANNA_WIF_PROVIDER=projects/$PROJECT_NUMBER/locations/global/workloadIdentityPools/github/providers/github-actions"
 echo "MANNA_SERVICE_ACCOUNT=$SA"
+echo "MANNA_FILES_SITE=$SITE"
+echo "MANNA_FILES_BASE_URL=https://$SITE.web.app"
 ```
 
-4. Signing key (on your own computer, never in chat or a commit): `openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out manna-k1.pem`, then `openssl pkey -in manna-k1.pem -pubout -out manna-k1.pub.pem`. Paste the private PEM as the repo secret `MANNA_SIGNING_KEY`; the public PEM goes into the app (ADR 0049). Keep an offline copy of the private key.
-5. Copy `publish/manna-publish.yml.example` to `.github/workflows/manna-publish.yml` in that repo (set the variable `MANNA_DESK_DIR` if the Desk folder is not `desk`), run it once with "Run workflow" and check `https://aelsha-manna.web.app/manna/en/index.json`.
-6. Point `PUBLISH_WORKFLOW_URL` in `web/js/config.js` at that workflow.
+5. Signing key (on your own computer, never in chat or a commit): `openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out manna-k1.pem`, then `openssl pkey -in manna-k1.pem -pubout -out manna-k1.pub.pem`. Paste the private PEM as the repo secret `MANNA_SIGNING_KEY`; the public PEM goes into the app (ADR 0049). Keep an offline copy of the private key.
+6. Copy `publish/manna-publish.yml.example` to `.github/workflows/manna-publish.yml` in that repo (set the variable `MANNA_DESK_DIR` if the Desk folder is not `desk`), run it once with "Run workflow" and check `https://<site>.web.app/manna/en/index.json`. Put that host into the app's pinned files host (ADR 0049).
+7. Point `PUBLISH_WORKFLOW_URL` in `web/js/config.js` at that workflow.
 
 If firebase-tools reports it cannot check enabled APIs, also grant the service account `roles/serviceusage.serviceUsageConsumer`.

@@ -10,7 +10,7 @@ const OUT = process.argv[2];
 const FS = 'http://127.0.0.1:8080/v1/projects/demo-manna/databases/(default)/documents';
 const H = { Authorization: 'Bearer owner', 'Content-Type': 'application/json' };
 const arr = (xs) => ({ arrayValue: { values: xs.map((x) => ({ stringValue: x })) } });
-const rolesV = (r) => ({ mapValue: { fields: { author: { booleanValue: !!r.author }, doctrine: { booleanValue: !!r.doctrine }, admin: { booleanValue: !!r.admin }, editor: arr(r.editor || []) } } });
+const rolesV = (r) => ({ mapValue: { fields: { author: { booleanValue: !!r.author }, doctrine: arr(r.doctrine || []), admin: { booleanValue: !!r.admin }, editor: arr(r.editor || []) } } });
 async function invite(email, r) {
   const res = await fetch(`${FS}/invites/${email}`, { method: 'PATCH', headers: H, body: JSON.stringify({ fields: { roles: rolesV(r) } }) });
   if (!res.ok) throw new Error(await res.text());
@@ -38,7 +38,7 @@ async function asUser(browser, email, name, fn) {
 (async () => {
   await invite('writer@example.org', { author: true });
   await invite('ed@example.org', { editor: ['en'] });
-  await invite('doc@example.org', { doctrine: true });
+  await invite('doc@example.org', { doctrine: ['en'] });
   await invite('admin@example.org', { admin: true });
   const browser = await chromium.launch();
   const words = (n) => Array.from({ length: n }, (_, i) => (i % 12 === 11 ? 'grace.\n\n' : 'grace')).join(' ');

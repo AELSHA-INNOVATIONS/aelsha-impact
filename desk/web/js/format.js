@@ -20,6 +20,7 @@ export const MEASURE = { ta: INDIC, te: INDIC, ml: INDIC, 'zh-Hans': CJK };
 export const measureFor = (lang) => MEASURE[lang] ?? WORDS;
 
 export const THOUGHT_MAX = (lang) => (lang === 'zh-Hans' ? 60 : 120);
+export const SERIES_MAX = 60; // characters (code points); the app mirrors this
 
 export function countWords(text) {
   const t = text.trim();
@@ -123,7 +124,15 @@ export function validate(piece) {
   if (/\n/u.test(thought)) p.push('thought: one line only');
   if ([...thought].length > THOUGHT_MAX(lang)) p.push(`thought: at most ${THOUGHT_MAX(lang)} characters`);
 
+  const series = piece.series ?? '';
+  if (typeof series !== 'string') p.push('series: plain text');
+  else if (series !== '') {
+    if (/\n/u.test(series)) p.push('series: one line only');
+    if ([...series].length > SERIES_MAX) p.push(`series: at most ${SERIES_MAX} characters`);
+  }
+
   for (const f of ['title', 'reflection', 'prayer', 'thought']) p.push(...plainTextProblems(f, piece[f] ?? ''));
+  if (typeof series === 'string') p.push(...plainTextProblems('series', series));
 
   const a = piece.author ?? {};
   if (!a.id || !/^[a-z0-9]{4,32}$/u.test(a.id)) p.push('author.id: an opaque id');
