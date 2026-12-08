@@ -78,13 +78,15 @@ export function toMs(v) {
   if (typeof v === 'string') { const t = Date.parse(v); return Number.isNaN(t) ? 0 : t; }
   return 0;
 }
-const stampOf = (p) => Math.max(toMs(p.updatedAt), toMs(p.approvedAt));
 
 /** A writer-controlled time (profiles): ms in (0, nowMs], anything else (future, negative, not a number) 0 or nowMs. */
 export function clampMs(v, nowMs) {
   const t = toMs(v);
   return Number.isFinite(t) && t > 0 ? Math.min(t, nowMs) : 0;
 }
+
+/** A piece's newest change, clamped like profile times so a bad updatedAt never moves `generated` ahead. */
+const stampOf = (p, nowMs) => Math.max(clampMs(p.updatedAt, nowMs), clampMs(p.approvedAt, nowMs));
 
 /** Why a piece may not be published, or null. The publisher trusts no query. */
 export function approvalProblem(p) {
@@ -209,7 +211,8 @@ export function buildPayloads(pieces, { now = new Date(), withdrawn = [], aheadD
   const keepFrom = addDays(today, -KEEP_WITHDRAWN_DAYS);
   const skipped = [];
   const byLangMonth = new Map();
-  const gone = withdrawn.map(normWithdrawn);
+  const nowMs = now.getTime();
+  const gone = withdrawn.map(normWithdrawn).map((w) => ({ ...w, at: clampMs(w.at, nowMs) }));
   const goneIds = new Set(gone.map((w) => w.id));
   const authors = authorStates(profiles, { now, authorIds });
   const published = new Map(); // uid -> Map<lang, earliest stamp>
@@ -218,7 +221,7 @@ export function buildPayloads(pieces, { now = new Date(), withdrawn = [], aheadD
     if (goneIds.has(raw.id) || raw.date > last) continue;
     const s = authors.byUid.get(raw.authorUid);
     let p = raw;
-    let stamp = stampOf(raw);
+    let stamp = stampOf(raw, nowMs);
     if (s?.pieces === 'withdraw') {
       // The writer left or was taken down: the piece leaves the month files.
       if (typeof raw.date === 'string' && raw.date >= keepFrom && !goneIds.has(raw.id)) {
@@ -244,7 +247,7 @@ export function buildPayloads(pieces, { now = new Date(), withdrawn = [], aheadD
     if (s && s.pieces === 'publish') {
       if (!published.has(raw.authorUid)) published.set(raw.authorUid, new Map());
       const m = published.get(raw.authorUid);
-      m.set(p.lang, Math.min(m.get(p.lang) ?? Infinity, stampOf(raw)));
+      m.set(p.lang, Math.min(m.get(p.lang) ?? Infinity, stampOf(raw, nowMs)));
     }
   }
 
