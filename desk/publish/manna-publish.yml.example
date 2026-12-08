@@ -46,7 +46,7 @@ jobs:
           node-version: '22'
 
       - name: Tests (format and publisher)
-        run: node --test test/format.test.mjs test/build.test.mjs test/run.test.mjs
+        run: node --test test/format.test.mjs test/profile.test.mjs test/build.test.mjs test/authors.test.mjs test/run.test.mjs
 
       # Google's official action, pinned by commit (v2.1.13). The aelsha-impact repo pins v3.0.0
       # (7c6bc770dae815cd3e89ee6cdf493a5fab2cc093) for impact-weekly; either works here.

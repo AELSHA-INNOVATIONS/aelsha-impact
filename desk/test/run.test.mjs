@@ -23,7 +23,8 @@ const enc = (v) => {
   if (Array.isArray(v)) return { arrayValue: { values: v.map(enc) } };
   return { mapValue: { fields: Object.fromEntries(Object.entries(v).map(([k, x]) => [k, enc(x)])) } };
 };
-const doc = (coll, id, data) => ({ document: { name: `projects/aelsha-manna/databases/(default)/documents/${coll}/${id}`, fields: enc(data).mapValue.fields }, readTime: '2027-01-30T06:00:00Z' });
+const UPDATED = '2027-01-29T10:00:00.123456Z';
+const doc = (coll, id, data) => ({ document: { name: `projects/aelsha-manna/databases/(default)/documents/${coll}/${id}`, fields: enc(data).mapValue.fields, updateTime: UPDATED }, readTime: '2027-01-30T06:00:00Z' });
 
 const piece = (date, status, over = {}) => ({
   authorUid: 'firebaseUid', author: { id: 'a17x', name: 'Pr. A' }, lang: 'en', cadence: 'daily', date,
@@ -53,18 +54,25 @@ const DB = {
 };
 
 const SITE = 'https://leafline-files.web.app';
-function fakeFetch(calls, deployed = new Map(), db = DB) {
+// onCommit(writes) may return a failed response (e.g. a precondition that no longer holds).
+function fakeFetch(calls, deployed = new Map(), db = DB, commits = [], onCommit = () => null) {
   return async (url, init) => {
     calls.push({ url, init });
     if (url.startsWith(SITE)) {
       const text = deployed.get(url.slice(SITE.length + 1));
       return text ? { ok: true, status: 200, text: async () => text } : { ok: false, status: 404, text: async () => '' };
     }
+    if (url.endsWith(':commit')) {
+      const failed = onCommit(JSON.parse(init.body).writes);
+      if (failed) return failed;
+      commits.push(...JSON.parse(init.body).writes);
+      return { ok: true, status: 200, json: async () => ({}) };
+    }
     const q = JSON.parse(init.body).structuredQuery;
     const coll = q.from[0].collectionId;
-    const { fieldPath } = q.where.fieldFilter.field;
-    const want = q.where.fieldFilter.value.stringValue;
-    const rows = Object.entries(db[coll]).filter(([, d]) => d[fieldPath] === want).map(([id, d]) => doc(coll, id, d));
+    const fieldPath = q.where?.fieldFilter.field.fieldPath;
+    const want = q.where?.fieldFilter.value.stringValue;
+    const rows = Object.entries(db[coll] ?? {}).filter(([, d]) => !q.where || d[fieldPath] === want).map(([id, d]) => doc(coll, id, d));
     return { ok: true, status: 200, json: async () => [{ readTime: 'x' }, ...rows] };
   };
 }
@@ -203,4 +211,142 @@ test('a month over 256 KB stops the run and names the language and month', async
     fetchFn: fakeFetch([], new Map(), { pieces, audit: {} }), outDir, now: NOW, log: () => {},
   }), (e) => /language ta, 2027-01/.test(e.message) && e.message.includes(String(MAX_BYTES)));
   await assert.rejects(readdir(outDir), /ENOENT/); // nothing written
+});
+
+// ---- writer profiles (ADR 0051) ----------------------------------------------
+const LIVE = { name: 'Anitha Joseph', title: 'sis', role: 'Pastor', ministry: 'Bethel Church', country: 'IN', verse: 'JHN 3:30', bios: { en: 'I came to faith at nineteen.' }, colour: 3 };
+const PROFILE_DB = () => ({
+  pieces: {
+    byLive: piece('2027-01-25', 'approved', { authorUid: 'uidLive', author: { id: 'live1234', name: 'Old Name', place: 'Madurai' } }),
+    byGone: piece('2027-01-26', 'approved', { authorUid: 'uidGone', author: { id: 'gone1234', name: 'Gone Writer' } }),
+    byAnon: piece('2027-01-27', 'approved', { authorUid: 'uidAnon', author: { id: 'anon1234', name: 'Anon Writer' } }),
+    byAnonTa: piece('2027-01-27', 'approved', { lang: 'ta', reflection: 'அ'.repeat(1500), prayer: 'அ'.repeat(200), authorUid: 'uidAnon', author: { id: 'anon1234', name: 'Anon Writer' } }),
+  },
+  audit: {},
+  profiles: {
+    uidLive: { authorId: 'live1234', live: LIVE, approved: { by: 'ed1', at: Date.parse('2027-01-02T00:00:00Z') }, consent: { at: 1, policy: '2026-12-08', adult: true } },
+    uidGone: { authorId: 'gone1234', live: { ...LIVE, name: 'Gone Writer' }, draft: { ...LIVE, name: 'Gone Writer' }, consent: { at: 1, policy: '2026-12-08', adult: true },
+      review: { state: 'none', notes: [], at: 1 }, place: 'Chennai', removal: { at: Date.parse('2027-01-20T00:00:00Z'), by: 'writer' } },
+    uidAnon: { authorId: 'anon1234', name: 'Anon Writer', removal: { at: Date.parse('2027-01-21T00:00:00Z'), pieces: 'anon', by: 'writer' } },
+    uidDone: { authorId: 'done1234', removal: { at: 1, pieces: 'anon', by: 'writer', done: NOW.getTime() - 86400000 } },
+  },
+});
+
+async function publishProfiles(db = PROFILE_DB(), onCommit = undefined) {
+  const outDir = join(await mkdtemp(join(tmpdir(), 'manna-')), 'site');
+  const calls = [];
+  const commits = [];
+  const logs = [];
+  await run({
+    env: { GOOGLE_OAUTH_ACCESS_TOKEN: 'tok123', MANNA_SIGNING_KEY: priv, MANNA_FILES_SITE: 'leafline-files' },
+    fetchFn: fakeFetch(calls, new Map(), db, commits, onCommit), outDir, now: NOW, log: (m) => logs.push(m),
+  });
+  return { outDir, calls, commits, logs };
+}
+
+test('profiles are read; authors.json lists the live writer; the removed and anonymous ones are withdrawn authors', async () => {
+  const { outDir, logs } = await publishProfiles();
+  const authors = verifyEnvelope(await readFile(join(outDir, 'public/manna/en/authors.json'), 'utf8'), pub);
+  assert.deepEqual(authors.authors.map((a) => a.id), ['live1234']);
+  const month = verifyEnvelope(await readFile(join(outDir, 'public/manna/en/2027-01.json'), 'utf8'), pub);
+  assert.deepEqual(month.entries.map((e) => [e.id, e.author]), [
+    ['en-byLive', { id: 'live1234', name: 'Anitha Joseph', role: 'Pastor', ministry: 'Bethel Church' }],
+    ['en-byAnon', { id: 'anon', name: 'A Manna writer' }],
+  ]);
+  const idx = verifyEnvelope(await readFile(join(outDir, 'public/manna/en/index.json'), 'utf8'), pub);
+  assert.equal(idx.authorsRev, authors.generated);
+  assert.deepEqual(idx.withdrawnAuthors, ['anon1234', 'done1234', 'gone1234']);
+  assert.deepEqual(idx.withdrawn, ['en-byGone']);
+  const all = (await Promise.all((await walk(outDir)).map((f) => readFile(f, 'utf8')))).join('\n');
+  for (const gone of ['Gone Writer', 'Anon Writer', 'Madurai', 'Chennai', 'uidLive']) assert.ok(!all.includes(gone), gone);
+  assert.ok(!logs.join('\n').includes('uid'), 'no uid in the logs');
+  assert.ok(logs.includes('removal of gone1234: 1 pieces withdrawn, 0 made anonymous'));
+  assert.ok(logs.includes('removal of anon1234: 0 pieces withdrawn, 2 made anonymous'));
+});
+
+test('removal: pieces withdrawn or made anonymous, then the profile keeps only authorId and removal.done, with an audit record', async () => {
+  const { commits, calls } = await publishProfiles();
+  const root = 'projects/aelsha-manna/databases/(default)/documents';
+  assert.ok(calls.some((c) => c.url.endsWith('/documents:commit') && c.init.headers.Authorization === 'Bearer tok123'));
+  const byName = Object.fromEntries(commits.map((w) => [w.update.name, w]));
+  const gonePiece = byName[`${root}/pieces/byGone`];
+  assert.deepEqual(gonePiece.updateMask.fieldPaths, ['status', 'updatedAt', 'author']);
+  assert.equal(gonePiece.update.fields.status.stringValue, 'withdrawn');
+  assert.equal(gonePiece.update.fields.updatedAt.integerValue, String(Date.parse('2027-01-20T00:00:00Z')));
+  assert.equal(byName[`${root}/pieces/byAnonTa`].update.fields.author.mapValue.fields.name.stringValue, 'ஒரு மன்னா எழுத்தாளர்');
+  assert.deepEqual(byName[`${root}/pieces/byAnon`].updateMask.fieldPaths, ['author']);
+  assert.equal(byName[`${root}/pieces/byLive`], undefined);
+  const prof = byName[`${root}/profiles/uidGone`];
+  assert.deepEqual(prof.updateMask.fieldPaths, ['draft', 'live', 'consent', 'review', 'approved', 'takedown', 'name', 'role', 'ministry', 'place', 'removal.done']);
+  assert.deepEqual(prof.currentDocument, { updateTime: UPDATED }, 'erases only the profile as it was read');
+  assert.deepEqual(Object.keys(prof.update.fields), ['removal']);
+  assert.equal(prof.update.fields.removal.mapValue.fields.done.integerValue, String(NOW.getTime()));
+  const audit = commits.find((w) => w.update.name.startsWith(`${root}/profiles/uidGone/audit/`));
+  assert.deepEqual(audit.currentDocument, { exists: false });
+  assert.deepEqual(audit.update.fields.fields.arrayValue.values.map((v) => v.stringValue), ['draft', 'live', 'consent', 'review', 'place']);
+  assert.ok(byName[`${root}/profiles/uidAnon`]);
+  assert.equal(byName[`${root}/profiles/uidDone`], undefined, 'a finished removal is not redone');
+  assert.equal(byName[`${root}/profiles/uidLive`], undefined);
+});
+
+test('the next run after a removal gives the same files and writes nothing', async () => {
+  const db = PROFILE_DB();
+  const first = await publishProfiles(db);
+  // apply the first run's writes to the fake database
+  const after = PROFILE_DB();
+  after.pieces.byGone = { ...after.pieces.byGone, status: 'withdrawn', updatedAt: Date.parse('2027-01-20T00:00:00Z'), author: { id: 'anon', name: 'A Manna writer' } };
+  after.pieces.byAnon.author = { id: 'anon', name: 'A Manna writer' };
+  after.pieces.byAnonTa.author = { id: 'anon', name: 'ஒரு மன்னா எழுத்தாளர்' };
+  after.profiles.uidGone = { authorId: 'gone1234', removal: { ...after.profiles.uidGone.removal, done: NOW.getTime() } };
+  after.profiles.uidAnon = { authorId: 'anon1234', removal: { ...after.profiles.uidAnon.removal, done: NOW.getTime() } };
+  const second = await publishProfiles(after);
+  assert.equal(second.commits.length, 0);
+  for (const f of (await walk(join(first.outDir, 'public/manna'))).map((x) => x.slice(first.outDir.length + 1))) {
+    assert.equal(JSON.parse(await readFile(join(second.outDir, f), 'utf8')).payload, JSON.parse(await readFile(join(first.outDir, f), 'utf8')).payload, f);
+  }
+});
+
+test('a finished removal also deletes a take-down', async () => {
+  const db = PROFILE_DB();
+  db.profiles.uidGone.takedown = { at: Date.parse('2027-01-19T00:00:00Z'), by: 'adm', reason: 'Asked by the church', pieces: 'keep' };
+  const { commits } = await publishProfiles(db);
+  const prof = commits.find((w) => w.update.name.endsWith('/profiles/uidGone'));
+  assert.ok(prof.updateMask.fieldPaths.includes('takedown'));
+  assert.ok(!('takedown' in prof.update.fields));
+  const audit = commits.find((w) => w.update.name.includes('/profiles/uidGone/audit/'));
+  assert.ok(audit.update.fields.fields.arrayValue.values.some((v) => v.stringValue === 'takedown'));
+});
+
+test('a removal cancelled after the read wins: none of that writer\'s writes are committed, others still are', async () => {
+  // The writer cancels between the publisher's read and its commit, so the profile's
+  // updateTime no longer matches and Firestore refuses the whole commit for that writer.
+  const onCommit = (writes) => (writes.some((w) => w.currentDocument?.updateTime && w.update.name.endsWith('/profiles/uidGone'))
+    ? { ok: false, status: 400, json: async () => ({ error: { status: 'FAILED_PRECONDITION' } }) } : null);
+  const { commits, logs } = await publishProfiles(PROFILE_DB(), onCommit);
+  assert.ok(!commits.some((w) => w.update.name.endsWith('/pieces/byGone')), 'the piece is not withdrawn');
+  assert.ok(!commits.some((w) => w.update.name.includes('/profiles/uidGone')), 'the profile is not erased');
+  assert.ok(commits.some((w) => w.update.name.endsWith('/profiles/uidAnon')), 'other removals finish');
+  assert.ok(logs.some((l) => /gone1234.*changed/.test(l)), logs.join('\n'));
+});
+
+test('a writer-set removal time is clamped to now when it becomes a piece updatedAt', async () => {
+  const db = PROFILE_DB();
+  db.profiles.uidGone.removal.at = 9e15; // far future, still a valid integer
+  const { commits, outDir } = await publishProfiles(db);
+  const w = commits.find((x) => x.update.name.endsWith('/pieces/byGone'));
+  assert.ok(Number(w.update.fields.updatedAt.integerValue) <= NOW.getTime());
+  const idx = verifyEnvelope(await readFile(join(outDir, 'public/manna/en/index.json'), 'utf8'), pub);
+  assert.ok(Date.parse(idx.generated) <= NOW.getTime());
+});
+
+test('authorIds claims are read: a profile squatting a claimed id gets no entry and its pieces show anonymously', async () => {
+  const db = PROFILE_DB();
+  db.authorIds = { live1234: { uid: 'uidLive' } };
+  db.profiles.uidSquat = { authorId: 'live1234', live: { ...LIVE, name: 'Impostor' }, approved: { by: 'ed1', at: 1 } };
+  db.pieces.bySquat = piece('2027-01-24', 'approved', { authorUid: 'uidSquat', author: { id: 'live1234', name: 'Impostor' } });
+  const { outDir } = await publishProfiles(db);
+  const authors = verifyEnvelope(await readFile(join(outDir, 'public/manna/en/authors.json'), 'utf8'), pub);
+  assert.deepEqual(authors.authors.map((a) => [a.id, a.name]), [['live1234', 'Anitha Joseph']]);
+  const month = verifyEnvelope(await readFile(join(outDir, 'public/manna/en/2027-01.json'), 'utf8'), pub);
+  assert.deepEqual(month.entries.find((e) => e.id === 'en-bySquat').author, { id: 'anon', name: 'A Manna writer' });
 });

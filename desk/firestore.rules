@@ -7,7 +7,10 @@ rules_version = '2';
 // roles/{uid}:   { email, roles: { author, admin: bool, editor: [langs], doctrine: [langs] } }
 // invites/{email}: same `roles` map; written by admins; claimed once, and the
 //                claim deletes it, so removing a person's role sticks
-// profiles/{uid}: { authorId, name, role, ministry, place }  (the public line)
+// profiles/{uid}: { authorId, consent, draft, live, review, approved, removal, takedown }
+//                (ADR 0051; legacy flat name/role/ministry/place until the first approval)
+// profiles/{uid}/audit/{id}: { at, by, action, fields }  create-only
+// authorIds/{id}: { uid }  claims an authorId, created with the profile; never changed
 // pieces/{id}:   see PIECE below
 // slots/{lang_cadence_key}: { pieceId }  one approved piece per calendar slot
 // audit/{id}:    append-only record of every state change
@@ -47,24 +50,167 @@ service cloud.firestore {
         && request.resource.data.keys().hasOnly(['email', 'roles']);
     }
 
-    // ---- the public line -------------------------------------------------
-    match /profiles/{uid} {
-      allow read: if hasRoleDoc();
-      allow create: if isAuthor() && request.auth.uid == uid
-        && request.resource.data.authorId is string
-        && request.resource.data.authorId.matches('^[a-z0-9]{8,32}$')
-        && validProfile(request.resource.data);
-      allow update: if isAuthor() && request.auth.uid == uid
-        && request.resource.data.authorId == resource.data.authorId
-        && validProfile(request.resource.data);
-      allow delete: if isAdmin();
+    // ---- writer profiles (ADR 0051) ---------------------------------------------
+    // The author writes draft, consent, review (none|changes -> waiting, waiting -> none)
+    // and removal. A language editor who is not the author copies draft to live exactly
+    // and sets approved. Admins take a page down. Only the publisher (service account,
+    // not these rules) sets removal.done and erases the rest. Nobody deletes a profile:
+    // authorId is never reused.
+    function currentPolicy() { return '2026-12-08'; } // = PROFILE_POLICY in web/js/format.js
+    function titles() { return ['', 'pastor', 'rev', 'bro', 'sis', 'evangelist', 'elder', 'fr']; }
+    function legacyKeys() { return ['name', 'role', 'ministry', 'place']; }
+    function isEditorAny() { return hasRoleDoc() && me().editor is list && me().editor.size() > 0; }
+    // A time a person writes (ms since the epoch) must be within 5 minutes of the server's.
+    function recent(t) {
+      return t is int && t >= request.time.toMillis() - 300000 && t <= request.time.toMillis() + 300000;
     }
-    function validProfile(d) {
-      return d.keys().hasOnly(['authorId', 'name', 'role', 'ministry', 'place'])
-        && d.name is string && d.name.size() > 0 && d.name.size() <= 80
-        && (!('role' in d) || (d.role is string && d.role.size() <= 80))
-        && (!('ministry' in d) || (d.ministry is string && d.ministry.size() <= 80))
-        && (!('place' in d) || (d.place is string && d.place.size() <= 80));
+    function profileActions() {
+      return ['consent', 'submit', 'withdraw-request', 'removal', 'cancel-removal', 'approve', 'changes', 'takedown', 'lift-takedown'];
+    }
+    function changed(k) { return request.resource.data.diff(resource.data).affectedKeys().hasAny([k]); }
+    function optLine(v) { return v == null || (v is string && v.size() <= 120); }
+    function bioOk(b, k) { return !(k in b) || (b[k] is string && b[k].size() > 0 && b[k].size() <= 1600); }
+    function validBios(b) {
+      return b is map && b.keys().hasOnly(langs())
+        && bioOk(b, 'en') && bioOk(b, 'ta') && bioOk(b, 'es') && bioOk(b, 'pt-BR') && bioOk(b, 'fr')
+        && bioOk(b, 'ru') && bioOk(b, 'zh-Hans') && bioOk(b, 'de') && bioOk(b, 'te') && bioOk(b, 'ml');
+    }
+    // Coarse shape only; format.js validateProfile has the exact rules and the publisher checks again.
+    function validDraft(d) {
+      return d is map
+        && d.keys().hasOnly(['name', 'title', 'role', 'ministry', 'country', 'verse', 'bios', 'colour'])
+        && d.name is string && d.name.size() > 0 && d.name.size() <= 120
+        && optLine(d.get('role', null)) && optLine(d.get('ministry', null))
+        && (!('title' in d) || d.title == null || d.title in titles())
+        && (!('country' in d) || d.country == null || (d.country is string && d.country.matches('^([A-Z]{2})?$')))
+        && (!('verse' in d) || d.verse == null
+          || (d.verse is string && d.verse.matches('^([1-3]?[A-Z]{2,3} [0-9]{1,3}:[0-9]{1,3}(-[0-9]{1,3})?)?$')))
+        && d.colour is int && d.colour >= 0 && d.colour <= 7
+        && (!('bios' in d) || validBios(d.bios));
+    }
+    function validConsent(c) {
+      return c is map && c.keys().hasOnly(['at', 'policy', 'adult']) && c.at is int
+        && c.policy is string && c.adult == true;
+    }
+    function validReview(r) {
+      return r is map && r.keys().hasOnly(['state', 'notes', 'at']) && r.state in ['none', 'waiting', 'changes']
+        && (!('notes' in r) || r.notes is list) && recent(r.get('at', null));
+    }
+    function validRemoval(r, by) {
+      return r is map && r.keys().hasOnly(['at', 'pieces', 'by']) && recent(r.at) && r.by == by
+        && (!('pieces' in r) || r.pieces in ['withdraw', 'anon']);
+    }
+    function validTakedown(t) {
+      return t is map && t.keys().hasOnly(['at', 'by', 'reason', 'pieces']) && recent(t.at)
+        && t.by == request.auth.uid && t.reason is string && t.reason.size() >= 1 && t.reason.size() <= 500
+        && t.pieces in ['keep', 'withdraw'];
+    }
+    function stateOf(d) { return d.get('review', {}).get('state', 'none'); }
+    function removalDone(d) { return d.get('removal', {}).get('done', null) != null; }
+    // A draft may be sent for review only with consent to the current policy, and not
+    // while the page is being removed or is taken down.
+    function submittable(d) {
+      // The draft's shape is checked whenever it is written.
+      return 'draft' in d && 'consent' in d && validConsent(d.consent)
+        && d.consent.policy == currentPolicy() && !('removal' in d) && !('takedown' in d);
+    }
+
+    // The new profile's authorId is claimed in the same batch: nobody can take an id in use.
+    function claimsAuthorId(id) {
+      return !exists(/databases/$(db)/documents/authorIds/$(id))
+        && getAfter(/databases/$(db)/documents/authorIds/$(id)).data.uid == request.auth.uid;
+    }
+
+    match /authorIds/{id} {
+      allow read: if isAdmin();
+      // The writer, with their profile in the same batch; or an admin protecting a profile
+      // created before the claims existed.
+      allow create: if signedIn() && request.resource.data.keys().hasOnly(['uid'])
+        && ((request.resource.data.uid == request.auth.uid
+            && getAfter(/databases/$(db)/documents/profiles/$(request.auth.uid)).data.authorId == id)
+          || (isAdmin() && get(/databases/$(db)/documents/profiles/$(request.resource.data.uid)).data.authorId == id));
+      allow update, delete: if false;
+    }
+
+    match /profiles/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isEditorAny() || isAdmin());
+      allow create: if isAuthor() && request.auth.uid == uid && newProfile(request.resource.data)
+        && claimsAuthorId(request.resource.data.authorId);
+      allow update: if signedIn() && request.resource.data.authorId == resource.data.authorId
+        && (authorProfileEdit(uid) || approveProfile(uid) || askProfileChanges(uid) || adminTakedown() || adminRemoval());
+      allow delete: if false;
+
+      match /audit/{id} {
+        allow read: if isAdmin() || (signedIn() && request.auth.uid == uid);
+        allow create: if signedIn() && (request.auth.uid == uid || isEditorAny() || isAdmin())
+          && request.resource.data.by == request.auth.uid
+          && request.resource.data.keys().hasOnly(['at', 'by', 'action', 'fields'])
+          && request.resource.data.keys().hasAll(['at', 'by', 'action'])
+          && recent(request.resource.data.at)
+          && request.resource.data.action in profileActions();
+      }
+    }
+
+    function newProfile(d) {
+      return d.keys().hasOnly(['authorId', 'consent', 'draft', 'review'])
+        && d.authorId is string && d.authorId.matches('^[a-z0-9]{4,32}$') && !(d.authorId in ['anon', 'aelsha'])
+        && (!('draft' in d) || validDraft(d.draft))
+        && (!('consent' in d) || (validConsent(d.consent) && recent(d.consent.at)))
+        && (!('review' in d) || (validReview(d.review) && (d.review.state == 'none'
+          || (d.review.state == 'waiting' && submittable(d)))));
+    }
+
+    function authorProfileEdit(uid) {
+      let before = resource.data;
+      let after = request.resource.data;
+      return isAuthor() && request.auth.uid == uid && !removalDone(before)
+        && after.diff(before).affectedKeys().hasOnly(['draft', 'consent', 'review', 'removal'])
+        && (!changed('draft') || (validDraft(after.draft) && stateOf(before) != 'waiting'))
+        && (!changed('consent') || (validConsent(after.consent) && recent(after.consent.at)))
+        && (!changed('review') || (validReview(after.review)
+          && (after.review.get('notes', []) == [] || after.review.get('notes', []) == before.get('review', {}).get('notes', []))
+          && ((stateOf(before) in ['none', 'changes'] && after.review.state == 'waiting' && submittable(after))
+            || (stateOf(before) == 'waiting' && after.review.state == 'none'))))
+        && (!changed('removal') || !('removal' in after) || validRemoval(after.removal, 'writer'));
+    }
+
+    // Any editor may approve; a changed bio needs an editor of that language.
+    function approveProfile(uid) {
+      let before = resource.data;
+      let after = request.resource.data;
+      let oldBios = before.get('live', {}).get('bios', {});
+      let newBios = after.live.get('bios', {});
+      return isEditorAny() && request.auth.uid != uid
+        && stateOf(before) == 'waiting' && !('removal' in before) && !('takedown' in before)
+        && after.diff(before).affectedKeys().hasOnly(['live', 'approved', 'review', 'name', 'role', 'ministry', 'place'])
+        && after.live == before.draft && after.draft == before.draft
+        && after.approved.keys().hasOnly(['by', 'at']) && after.approved.by == request.auth.uid && recent(after.approved.at)
+        && validReview(after.review) && after.review.state == 'none'
+        && !after.keys().hasAny(legacyKeys())
+        && newBios.diff(oldBios).affectedKeys().hasOnly(me().editor);
+    }
+
+    function askProfileChanges(uid) {
+      let after = request.resource.data;
+      return isEditorAny() && request.auth.uid != uid
+        && stateOf(resource.data) == 'waiting'
+        && after.diff(resource.data).affectedKeys().hasOnly(['review'])
+        && validReview(after.review) && after.review.state == 'changes'
+        && after.review.notes is list && after.review.notes.size() >= 1;
+    }
+
+    function adminTakedown() {
+      let after = request.resource.data;
+      return isAdmin() && after.diff(resource.data).affectedKeys().hasOnly(['takedown'])
+        && (!('takedown' in after) || validTakedown(after.takedown));
+    }
+
+    // A removal that reached an admin some other way (e.g. by email).
+    function adminRemoval() {
+      let after = request.resource.data;
+      return isAdmin() && !removalDone(resource.data)
+        && after.diff(resource.data).affectedKeys().hasOnly(['removal'])
+        && (!('removal' in after) || validRemoval(after.removal, 'admin'));
     }
 
     // ---- pieces --------------------------------------------------------------

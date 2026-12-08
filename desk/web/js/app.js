@@ -1,13 +1,20 @@
 // Manna Writer's Desk (ADR 0050). Plain JS modules, Firebase SDK from Google's
 // CDN, no build. All user text is set with textContent, never innerHTML.
 import { firebaseConfig, FIREBASE_SDK, PUBLISH_WORKFLOW_URL } from './config.js';
-import { LANGS, CADENCES, validate, measureFor, size, minutes, THOUGHT_MAX } from './format.js';
+import {
+  LANGS, CADENCES, validate, measureFor, size, minutes, THOUGHT_MAX,
+  BOOKS, TITLES, NAME_MAX, LINE_MAX, PROFILE_POLICY, parseRef, plainProblems, validateProfile,
+} from './format.js';
+import {
+  LANG_NAMES, TITLE_LABELS, TITLE_SHORT, COLOUR_NAMES, fieldLabel, bookName, verseLabel, verseRef, normaliseDraft, startingDraft,
+  needsConsent, profileDiff, changedBioLangs, diffWords, profileStatus, approvalBlock, approvalUpdate, changesUpdate,
+  removalValue, takedownValue, snapshotFor, pieceAuthor, bioLangs, monogram, counter, bioCounter, kindHints, bioHints, autoChecks, countryOptions,
+} from './about.js';
 
 const main = document.getElementById('main');
 const nav = document.getElementById('nav');
 const signoutBtn = document.getElementById('signout');
 
-const LANG_NAMES = { en: 'English', ta: 'தமிழ் Tamil', es: 'Español', 'pt-BR': 'Português', fr: 'Français', ru: 'Русский', 'zh-Hans': '简体中文', de: 'Deutsch', te: 'తెలుగు Telugu', ml: 'മലയാളം Malayalam' };
 const STATUS = { draft: 'Draft', submitted: 'Waiting for review', changes: 'Changes asked', approved: 'Approved', withdrawn: 'Withdrawn' };
 
 // ---- tiny DOM helper ---------------------------------------------------------
@@ -105,25 +112,362 @@ function buildNav() {
   if (isReviewer()) tabs.push(['Review', viewReview]);
   tabs.push(['Calendar', viewCalendar]);
   if (roles.admin) tabs.push(['Admin', viewAdmin]);
-  if (roles.author) tabs.push(['My public line', viewProfile]);
+  if (roles.author) tabs.push(['About me', viewProfile]);
   const buttons = tabs.map(([label, fn]) => h('button', { onclick: (e) => { for (const b of nav.children) b.classList.remove('on'); e.target.classList.add('on'); fn(); } }, label));
   nav.replaceChildren(...buttons);
-  // A new writer starts by setting how readers will see their name.
-  (roles.author && !profile ? buttons[buttons.length - 1] : buttons[0]).click();
+  // A new writer (or one asked to agree to a new policy) starts on About me.
+  (roles.author && needsConsent(profile) ? buttons[buttons.length - 1] : buttons[0]).click();
 }
 
-// ---- public line --------------------------------------------------------------------
-function viewProfile() {
-  const f = { name: h('input', { value: profile?.name ?? '' }), role: h('input', { value: profile?.role ?? '' }), ministry: h('input', { value: profile?.ministry ?? '' }), place: h('input', { value: profile?.place ?? '' }) };
-  show(h('div', { class: 'card' },
-    h('h2', {}, 'How readers will see your name'),
-    h('p', { class: 'muted' }, 'Shown with every piece, e.g. "Pr. Anitha Joseph · Pastor · Bethel Church · Madurai, India". No email or phone.'),
-    h('label', {}, 'Name'), f.name, h('label', {}, 'Role'), f.role, h('label', {}, 'Church or ministry'), f.ministry, h('label', {}, 'Place'), f.place,
-    h('p', {}, h('button', { class: 'primary', onclick: async () => {
-      const data = { authorId: profile?.authorId ?? randomId(), name: f.name.value.trim(), role: f.role.value.trim(), ministry: f.ministry.value.trim(), place: f.place.value.trim() };
-      try { await fb.setDoc(ref(`profiles/${user.uid}`), data); profile = data; say('Saved. Thank you.'); } catch (e) { say(`Could not save: ${e.message}`); }
-    } }, 'Save'))));
+// ---- About me (writer profiles, ADR 0051) ----------------------------------------------
+const CONSENT_TEXT = 'Your name and what you write here will be public in the Aelsha Bible app and on aelsha.in, worldwide. It shows that you are a Christian. Once public, others may save or copy it. Removing it here cannot reach those copies. You can change or remove your page here any time.';
+const FAITH_LINE = 'Shares the faith of the Apostles\' and Nicene Creeds.';
+const NO_CONTACT = 'Writers can\'t be contacted here. If you need someone now, talk to a pastor or an adult you trust.';
+const SAVE_ERROR = 'We could not save. Nothing was lost; try again.';
+const NEVER_SEEN = 'Photo, email, phone, links, donations, how many read you, when you last wrote, when you changed this page.';
+const PUBLIC_SEEN = 'Display name, title, role, ministry, country, verse, your story in that language, monogram, the languages you write in, and the faith statement line.';
+
+const profileRef = (uid = user.uid) => ref(`profiles/${uid}`);
+async function loadProfile() { profile = (await fb.getDoc(profileRef())).data() ?? null; return profile; }
+// Every profile decision leaves a create-only record (profiles/{uid}/audit), in the same batch.
+function auditIn(b, uid, action, fields = []) {
+  b.set(fb.doc(fb.collection(db, `profiles/${uid}/audit`)), { at: now(), by: user.uid, action, fields });
 }
+const chip = (kind, label) => h('span', { class: `pill p-${kind}` }, label);
+const localKey = () => `manna-about-${user.uid}`;
+const keepLocal = (d) => { try { localStorage.setItem(localKey(), JSON.stringify(d)); } catch { /* private mode */ } };
+let flash = '';
+
+async function viewProfile() {
+  try { await loadProfile(); } catch (e) { return say(`Could not load your page: ${e.message}`); }
+  const st = profileStatus(profile);
+  if (st.kind === 'takedown') return show(takedownNotice(profile.takedown));
+  if (st.kind === 'removal') return show(removalPending());
+  if (st.kind === 'removed') return show(h('div', { class: 'card' }, chip('removed', 'Removed'), h('p', {}, 'Thank you for every word you shared. Your page has left phones and the website.')));
+  if (needsConsent(profile)) return show(consentScreen());
+  return aboutForm();
+}
+
+function consentScreen() {
+  const agree = h('input', { type: 'checkbox', id: 'pf-agree' });
+  const adult = h('input', { type: 'checkbox', id: 'pf-adult' });
+  const hint = h('p', { class: 'muted' }, 'Tick both to continue.');
+  const msg = h('p', { class: 'hint', 'aria-live': 'polite' });
+  const go = h('button', { class: 'primary', disabled: true, onclick: async () => {
+    const consent = { at: now(), policy: PROFILE_POLICY, adult: true };
+    try {
+      const b = fb.writeBatch(db);
+      if (profile) b.update(profileRef(), { consent });
+      else {
+        // The author id is claimed in the same batch (authorIds/{id}), so no one else can take it.
+        const authorId = randomId();
+        b.set(profileRef(), { authorId, consent, review: { state: 'none', notes: [], at: now() } });
+        b.set(ref(`authorIds/${authorId}`), { uid: user.uid });
+      }
+      auditIn(b, user.uid, 'consent', ['consent']);
+      await b.commit();
+      viewProfile();
+    } catch { msg.textContent = SAVE_ERROR; }
+  } }, 'Continue');
+  const sync = () => { go.disabled = !(agree.checked && adult.checked); hint.hidden = !go.disabled; };
+  agree.onchange = sync; adult.onchange = sync;
+  return h('div', { class: 'card' },
+    h('h1', {}, 'About me'),
+    profile?.consent ? h('p', { class: 'muted' }, 'The wording below changed since you last agreed, so we ask once more.') : null,
+    h('p', { class: 'lead' }, CONSENT_TEXT),
+    h('label', { class: 'check' }, agree, 'I agree'),
+    h('label', { class: 'check' }, adult, 'I am 18 or older'),
+    hint, h('p', {}, go), msg);
+}
+
+async function myPieceLangs() {
+  try {
+    const snap = await fb.getDocs(fb.query(fb.collection(db, 'pieces'), fb.where('authorUid', '==', user.uid)));
+    return [...new Set(snap.docs.map((d) => d.data().lang))];
+  } catch { return []; }
+}
+
+const countryName = (() => {
+  let names = null;
+  try { names = new Intl.DisplayNames(['en'], { type: 'region' }); } catch { names = null; }
+  return (code) => (code ? names?.of(code) ?? code : '');
+})();
+
+/** The App and Website previews of a draft (textContent only). */
+function previewOf(d, tab, lang, large, pieceLangs) {
+  const name = [TITLE_SHORT[d.title], d.name].filter(Boolean).join(' ') || 'Your name';
+  const line = [d.role, d.ministry, countryName(d.country)].filter(Boolean).join(' · ');
+  const bio = d.bios[lang] ?? '';
+  const verse = d.verse ? h('div', { class: 'verse' }, `${verseLabel(d.verse)} (the reader sees the words from their own Bible)`) : null;
+  const bioParas = bio ? bio.split('\n').map((p) => h('p', { lang }, p)) : [];
+  if (tab === 'website') {
+    return h('div', { class: `site-box${large ? ' large' : ''}` },
+      h('div', { class: 'eyebrow' }, 'About the writer'),
+      h('div', { class: 'writer' }, h('span', { class: `mono web w${d.colour}`, 'aria-hidden': 'true' }, monogram(d.name)),
+        h('div', {}, h('b', {}, name), line ? h('span', { class: 'muted' }, line) : null)),
+      verse, ...bioParas,
+      h('p', { class: 'small' }, FAITH_LINE), h('p', { class: 'small muted' }, NO_CONTACT),
+      h('span', { class: 'fake-button' }, 'More from this writer'));
+  }
+  return h('div', { class: `sheet${large ? ' large' : ''}` },
+    h('div', { class: 'small muted center' }, 'About the writer'),
+    h('div', { class: `mono big c${d.colour}`, 'aria-hidden': 'true' }, monogram(d.name)),
+    h('div', { class: 'pv-name' }, name),
+    line ? h('div', { class: 'muted center' }, line) : null,
+    d.verse ? h('div', { class: 'small muted' }, 'A verse that shaped this writer') : null, verse,
+    bio ? h('div', { class: 'small muted' }, 'In their words') : null, ...bioParas,
+    pieceLangs.length ? h('p', { class: 'small muted' }, `Writes in ${pieceLangs.map((l) => LANG_NAMES[l]).join(', ')}`) : null,
+    h('p', { class: 'small' }, FAITH_LINE), h('p', { class: 'small muted' }, NO_CONTACT),
+    h('span', { class: 'fake-button' }, 'Close'));
+}
+
+async function aboutForm() {
+  const st = profileStatus(profile);
+  const waiting = st.kind === 'waiting';
+  let local = null;
+  try { local = JSON.parse(localStorage.getItem(localKey()) ?? 'null'); } catch { local = null; }
+  const start = !waiting && local ? { ...startingDraft(profile), ...local } : startingDraft(profile);
+  const pieceLangs = await myPieceLangs();
+
+  const msg = h('p', { class: 'hint', 'aria-live': 'polite' }, flash); flash = '';
+  const field = (id, label, input, ...after) => h('div', { class: 'field' }, h('label', { for: id }, label), input, ...after);
+  const f = {
+    name: h('input', { id: 'pf-name', autocomplete: 'nickname' }),
+    title: h('select', { id: 'pf-title' }, h('option', { value: '' }, 'None'), ...TITLES.map((t) => h('option', { value: t }, TITLE_LABELS[t]))),
+    role: h('input', { id: 'pf-role' }),
+    ministry: h('input', { id: 'pf-ministry' }),
+    country: h('select', { id: 'pf-country' }, h('option', { value: '' }, 'Prefer not to say'), ...countryOptions().map((c) => h('option', { value: c.code }, c.name))),
+    book: h('select', { id: 'pf-book' }, h('option', { value: '' }, 'No verse yet'), ...BOOKS.map((b) => h('option', { value: b }, bookName(b)))),
+    chapter: h('input', { id: 'pf-chapter', type: 'number', min: 1, max: 150, inputmode: 'numeric' }),
+    from: h('input', { id: 'pf-from', type: 'number', min: 1, max: 176, inputmode: 'numeric' }),
+    count: h('select', { id: 'pf-count' }, ...[1, 2, 3].map((n) => h('option', { value: n }, n === 1 ? 'one verse' : `${n} verses`))),
+  };
+  f.name.value = start.name ?? ''; f.title.value = start.title ?? ''; f.role.value = start.role ?? '';
+  f.ministry.value = start.ministry ?? ''; f.country.value = start.country ?? '';
+  const v = parseRef(start.verse);
+  if (v) { f.book.value = v.book; f.chapter.value = v.chapter; f.from.value = v.verseFrom ?? ''; f.count.value = String((v.verseTo ?? v.verseFrom) - v.verseFrom + 1); }
+  const verseShown = h('p', { class: 'muted' });
+
+  // One-line fields: grey counter, amber near the limit; kind checks on blur.
+  const counters = {}; const hints = {};
+  for (const [k, max] of [['name', NAME_MAX], ['role', LINE_MAX], ['ministry', LINE_MAX]]) {
+    counters[k] = h('div', { class: 'count' }); hints[k] = h('div', { class: 'hint', 'aria-live': 'polite' });
+    const lineHints = (onlyFewer) => {
+      const c = counter(f[k].value, max);
+      const now = kindHints([...plainProblems(k, f[k].value.trim()), ...(c.over ? [`${k}: at most ${max} characters (now ${c.n})`] : [])]);
+      const shown = [...hints[k].children].map((x) => x.textContent);
+      if (!onlyFewer || now.length < shown.length) hints[k].replaceChildren(...now.filter((t) => !onlyFewer || shown.includes(t)).map((t) => h('div', {}, t)));
+    };
+    f[k].addEventListener('input', () => lineHints(true));
+    f[k].addEventListener('blur', () => lineHints(false));
+  }
+
+  // Bios: one tab per language the writer works in.
+  const bioBox = {}; const bioCount = {}; const bioHint = {};
+  const tabs = h('div', { class: 'tabs', role: 'tablist', 'aria-label': 'Your story, by language' });
+  const panes = h('div');
+  let current = null; let previewLang = null;
+  const addLang = h('select', { id: 'pf-addlang', 'aria-label': 'Add a language' });
+  const fillAddLang = () => addLang.replaceChildren(h('option', { value: '' }, '+ Add a language'), ...LANGS.filter((l) => !bioBox[l]).map((l) => h('option', { value: l }, LANG_NAMES[l])));
+  const pick = (lang) => {
+    current = lang; previewLang = lang;
+    for (const b of tabs.children) { const on = b.dataset.lang === lang; b.setAttribute('aria-selected', String(on)); b.classList.toggle('on', on); }
+    for (const p of panes.children) p.hidden = p.dataset.lang !== lang;
+    refresh();
+  };
+  const addBio = (lang, text = '') => {
+    const ta = h('textarea', { id: `pf-bio-${lang}`, lang, rows: 7 });
+    ta.value = text;
+    bioBox[lang] = ta; bioCount[lang] = h('div', { class: 'count' }); bioHint[lang] = h('div', { class: 'hint', 'aria-live': 'polite' });
+    // New hints appear on blur; a hint that no longer applies goes at once, so nothing moves under the next click.
+    const showHints = (onlyFewer) => {
+      const now = bioHints(ta.value, lang); const shown = [...bioHint[lang].children].map((c) => c.textContent);
+      if (!onlyFewer || now.length < shown.length) bioHint[lang].replaceChildren(...now.filter((t) => !onlyFewer || shown.includes(t)).map((t) => h('div', {}, t)));
+    };
+    ta.addEventListener('input', () => { showHints(true); refresh(); });
+    ta.addEventListener('blur', () => showHints(false));
+    panes.append(h('div', { role: 'tabpanel', 'data-lang': lang },
+      h('label', { for: ta.id }, `Your story in ${LANG_NAMES[lang]}`), ta, bioCount[lang], bioHint[lang]));
+    tabs.append(h('button', { type: 'button', role: 'tab', class: 'tab', 'data-lang': lang, onclick: () => pick(lang) }, LANG_NAMES[lang]));
+    fillAddLang();
+  };
+  addLang.onchange = () => { const l = addLang.value; if (l) { addBio(l); pick(l); } };
+
+  const swatches = h('div', { class: 'swatches', role: 'radiogroup', 'aria-label': 'Monogram colour' },
+    ...COLOUR_NAMES.map((name, i) => h('label', { class: `swatch c${i}` },
+      h('input', { type: 'radio', name: 'pf-colour', value: i, checked: i === (start.colour ?? 0) }), h('span', { class: 'sr' }, name))));
+  const mono = h('span', { class: 'mono', 'aria-hidden': 'true' });
+
+  const read = () => normaliseDraft({
+    name: f.name.value, title: f.title.value, role: f.role.value, ministry: f.ministry.value, country: f.country.value,
+    verse: f.book.value ? verseRef(f.book.value, f.chapter.value, f.from.value, f.count.value) : null,
+    bios: Object.fromEntries(Object.entries(bioBox).map(([l, t]) => [l, t.value])),
+    colour: Number(swatches.querySelector('input:checked')?.value ?? 0),
+  });
+
+  let pvTab = 'app'; let large = false;
+  const pvBox = h('div', { class: 'pv-frame' });
+  const pvTabs = h('div', { class: 'tabs', role: 'tablist', 'aria-label': 'Preview' },
+    ...[['app', 'App'], ['website', 'Website']].map(([k, label]) => h('button', { type: 'button', role: 'tab', class: 'tab', 'data-k': k, onclick: () => { pvTab = k; refresh(); } }, label)));
+  const largeBox = h('input', { type: 'checkbox', onchange: (e) => { large = e.target.checked; refresh(); } });
+  const problems = h('div', { class: 'hint', 'aria-live': 'polite' });
+
+  function refresh() {
+    const d = read();
+    for (const [k, max] of [['name', NAME_MAX], ['role', LINE_MAX], ['ministry', LINE_MAX]]) {
+      const c = counter(f[k].value, max); counters[k].textContent = c.text; counters[k].classList.toggle('near', c.near);
+    }
+    for (const [l, ta] of Object.entries(bioBox)) {
+      const c = bioCounter(ta.value, l); bioCount[l].textContent = c.text; bioCount[l].classList.toggle('near', c.near);
+    }
+    verseShown.textContent = d.verse ? `${verseLabel(d.verse)}, shown in the reader's Bible` : f.book.value ? 'Choose the chapter and the first verse.' : '';
+    mono.textContent = monogram(d.name); mono.className = `mono c${d.colour}`;
+    for (const b of pvTabs.children) { const on = b.dataset.k === pvTab; b.setAttribute('aria-selected', String(on)); b.classList.toggle('on', on); }
+    pvBox.replaceChildren(previewOf(d, pvTab, previewLang ?? 'en', large, pieceLangs));
+    return d;
+  }
+  for (const el of [...Object.values(f), swatches]) { el.addEventListener('input', () => refresh()); el.addEventListener('change', () => refresh()); }
+
+  const save = async (send) => {
+    const d = read();
+    problems.replaceChildren();
+    if (!d.name) { problems.textContent = 'Please add a display name first. It is the only thing needed.'; f.name.focus(); return; }
+    if (send) {
+      const list = validateProfile(d);
+      if (list.length) {
+        problems.replaceChildren(h('div', {}, 'A few things to look at before sending:'),
+          ...list.map((p) => { const k = p.split(':')[0]; return h('div', {}, `${fieldLabel(k)}: ${kindHints([p], k.slice(5)).join(' ')}`); }));
+        return;
+      }
+    }
+    if (!navigator.onLine) { keepLocal(d); msg.textContent = 'You are offline. Your draft is kept on this device.'; return; }
+    try {
+      const b = fb.writeBatch(db);
+      b.update(profileRef(), send ? { draft: d, review: { state: 'waiting', notes: [], at: now() } } : { draft: d });
+      if (send) auditIn(b, user.uid, 'submit', profileDiff(profile.live, d).map((x) => x.field));
+      await b.commit();
+      try { localStorage.removeItem(localKey()); } catch { /* ignore */ }
+      flash = send ? 'Sent for review. Thank you.' : 'Draft saved. Only you can see it.';
+      viewProfile();
+    } catch { keepLocal(d); msg.textContent = SAVE_ERROR; }
+  };
+  const withdrawRequest = async () => {
+    try {
+      const b = fb.writeBatch(db);
+      b.update(profileRef(), { review: { state: 'none', notes: [], at: now() } });
+      auditIn(b, user.uid, 'withdraw-request');
+      await b.commit(); viewProfile();
+    } catch { msg.textContent = SAVE_ERROR; }
+  };
+
+  const notes = profile.review?.notes ?? [];
+  const sec = (n, title, ...kids) => h('section', { class: 'card' }, h('h2', {}, `${n} ${title}`), ...kids);
+  const form = h('div', { class: 'about-form' },
+    sec(1, 'Name & calling',
+      field('pf-name', 'Display name *', f.name, counters.name, hints.name),
+      h('p', { class: 'muted small' }, 'How you would like to be known. Initials are fine. It need not be your legal name.'),
+      field('pf-title', 'Title', f.title),
+      field('pf-role', 'Role', f.role, counters.role, hints.role),
+      h('p', { class: 'muted small' }, 'For example: Youth pastor, Bible teacher.'),
+      field('pf-ministry', 'Church or ministry', f.ministry, counters.ministry, hints.ministry),
+      h('p', { class: 'muted small' }, 'Leave blank if naming your church could put you or it at risk.'),
+      field('pf-country', 'Country', f.country),
+      h('p', { class: 'muted small' }, 'A country only, or none. Never a city or village.')),
+    sec(2, 'The verse that shaped me',
+      h('p', { class: 'muted small' }, 'Which verse has held you? Readers will see it in their own Bible.'),
+      field('pf-book', 'Book', f.book),
+      h('div', { class: 'row' }, field('pf-chapter', 'Chapter', f.chapter), field('pf-from', 'Verse', f.from), field('pf-count', 'How many', f.count)),
+      verseShown),
+    sec(3, 'Your story, by language',
+      h('p', { class: 'muted small' }, 'Readers meet Christ in your pieces. Here they only need to know who you are. Titles and degrees can stay out.'),
+      h('ol', { class: 'prompts' },
+        h('li', {}, 'How has the Lord met you or walked with you? One or two sentences.', h('span', { class: 'example' }, 'e.g. "I came to Christ through a neighbour\'s prayer."')),
+        h('li', {}, 'What would you like readers to carry from your pieces?', h('span', { class: 'example' }, 'e.g. "That God\'s Word is enough for today."')),
+        h('li', {}, 'Where do you serve, in words you are happy for anyone to read?')),
+      h('div', { class: 'row' }, tabs, addLang), panes,
+      h('p', { class: 'muted small' }, 'Share what God showed you more than what happened to you. Say only what you would say from the pulpit. Change or remove it any time.')),
+    sec(4, 'Monogram', h('div', { class: 'row' }, mono, swatches)),
+    h('details', { class: 'card' }, h('summary', {}, 'What readers never see'),
+      h('p', {}, NEVER_SEEN), h('p', { class: 'muted' }, `Public: ${PUBLIC_SEEN}`)));
+  if (waiting) for (const el of form.querySelectorAll('input, select, textarea')) el.disabled = true;
+
+  const chips = h('div', { class: 'row', role: 'status' }, chip(st.kind, st.label), st.draft ? chip('draft', 'Draft, only you can see this') : null);
+  show(chips,
+    h('h1', {}, 'About me'),
+    h('p', { class: 'lead' }, 'Pieces tell the Word. This page only says who is carrying it.'),
+    !profile.live && !waiting ? h('p', { class: 'muted' }, `Nothing is public until a language editor approves your page. Your pieces can be written and sent meanwhile${snapshotFor(profile) ? '.' : '; until then they are signed ‘A Manna writer’.'}`) : null,
+    st.kind === 'changes' && notes.length ? h('div', { class: 'card notes' }, h('h2', {}, 'Notes from a reviewer'),
+      ...notes.map((n) => h('p', {}, h('b', {}, `${fieldLabel(n.field)}: `), n.text))) : null,
+    st.kind === 'live' && notes.length ? h('p', { class: 'muted' }, `A note from the editor: ${notes.map((n) => n.text).join(' ')}`) : null,
+    waiting ? h('p', {}, h('button', { class: 'link', onclick: withdrawRequest }, 'Withdraw my request')) : null,
+    form,
+    h('section', { class: 'card' }, h('h2', {}, 'Preview'),
+      h('p', { class: 'muted small' }, 'Preview. Not yet public. The app may differ slightly.'),
+      h('div', { class: 'row' }, pvTabs, h('label', { class: 'check' }, largeBox, 'Large text')),
+      pvBox),
+    problems, msg,
+    waiting ? null : h('div', { class: 'sticky' },
+      h('button', { class: 'primary', onclick: () => save(true) }, 'Send for review'),
+      h('button', { class: 'link', onclick: () => save(false) }, 'Save draft')),
+    h('p', {}, h('button', { class: 'link quiet', onclick: () => show(removeScreen()) }, 'Remove my profile')));
+  const langs = bioLangs(start, pieceLangs, roles);
+  for (const l of langs) addBio(l, start.bios?.[l] ?? '');
+  if (waiting) for (const ta of Object.values(bioBox)) ta.disabled = true;
+  pick(langs[0]);
+}
+
+function removeScreen() {
+  const msg = h('p', { class: 'hint', 'aria-live': 'polite' });
+  const opts = [['withdraw', 'Withdraw them'], ['anon', 'Keep them as ‘A Manna writer’']];
+  const go = h('button', { class: 'outline', disabled: true }, 'Remove my profile');
+  const radios = opts.map(([v, label]) => h('label', { class: 'check' }, h('input', { type: 'radio', name: 'pf-pieces', value: v, required: true, onchange: () => { go.disabled = false; } }), label));
+  go.onclick = async () => {
+    const choice = radios.map((r) => r.querySelector('input')).find((i) => i.checked)?.value;
+    try {
+      const b = fb.writeBatch(db);
+      b.update(profileRef(), { removal: removalValue(choice, now()) });
+      auditIn(b, user.uid, 'removal', [choice]);
+      await b.commit();
+      await loadProfile();
+      show(removalPending(true));
+    } catch (e) { msg.textContent = e.message.startsWith('Please') ? e.message : SAVE_ERROR; }
+  };
+  return h('div', { class: 'card' },
+    h('h1', {}, 'Remove my profile'),
+    h('p', {}, 'This removes your page from the app and website within 30 days, usually at the next publish. What should happen to your pieces?'),
+    h('fieldset', {}, h('legend', {}, 'Your pieces (choose one)'), ...radios),
+    h('div', { class: 'row equal' }, go, h('button', { class: 'outline', onclick: () => viewProfile() }, 'Keep my profile')),
+    msg);
+}
+
+function removalPending(justNow = false) {
+  const msg = h('p', { class: 'hint', 'aria-live': 'polite' });
+  const cancel = async () => {
+    try {
+      const b = fb.writeBatch(db);
+      b.update(profileRef(), { removal: fb.deleteField() });
+      auditIn(b, user.uid, 'cancel-removal');
+      await b.commit(); viewProfile();
+    } catch { msg.textContent = SAVE_ERROR; }
+  };
+  const anon = profile?.removal?.pieces === 'anon';
+  return h('div', { class: 'card' },
+    h('div', { class: 'row', role: 'status' }, chip('removal', 'Removal in progress')),
+    h('p', { class: 'lead' }, 'Thank you for every word you shared. Your page will leave phones and the website soon.'),
+    h('p', { class: 'muted' }, anon ? 'Your pieces stay, signed ‘A Manna writer’.' : 'Your pieces will be withdrawn.'),
+    justNow ? null : h('p', { class: 'muted small' }, 'Until the next publish runs you can still change your mind.'),
+    h('p', {}, h('button', { class: 'link', onclick: cancel }, 'Changed your mind? Cancel removal')), msg);
+}
+
+function takedownNotice(t) {
+  return h('div', { class: 'card' },
+    h('div', { class: 'row', role: 'status' }, chip('takedown', 'Taken down by the Foundation')),
+    h('p', {}, 'The Foundation has taken your page down from the app and website.'),
+    h('p', {}, h('b', {}, 'Reason: '), t.reason),
+    h('p', {}, t.pieces === 'keep' ? 'Your pieces stay.' : 'Your pieces are withdrawn.'),
+    h('p', {}, 'If you think this is a mistake, reply to the editors and someone will talk it through with you.'));
+}
+
 function randomId() {
   const a = crypto.getRandomValues(new Uint8Array(12));
   return [...a].map((b) => 'abcdefghijklmnopqrstuvwxyz0123456789'[b % 36]).join('');
@@ -169,7 +513,7 @@ function editPiece(id, existing) {
   const problems = h('div', { class: 'problems' });
   const preview = h('div', { class: 'card preview' });
 
-  const read = () => ({ ...p, lang: f.lang.value, cadence: f.cadence.value, date: f.date.value, series: f.series.value.trim(), title: f.title.value.trim(), verse: f.verse.value.trim().toUpperCase(), passage: f.passage.value.trim().toUpperCase(), reflection: f.reflection.value.trim(), prayer: f.prayer.value.trim(), thought: f.thought.value.trim(), care: f.care.checked, author: { id: profile?.authorId ?? 'pending0', name: profile?.name ?? '' } });
+  const read = () => ({ ...p, lang: f.lang.value, cadence: f.cadence.value, date: f.date.value, series: f.series.value.trim(), title: f.title.value.trim(), verse: f.verse.value.trim().toUpperCase(), passage: f.passage.value.trim().toUpperCase(), reflection: f.reflection.value.trim(), prayer: f.prayer.value.trim(), thought: f.thought.value.trim(), care: f.care.checked, author: pieceAuthor(profile, f.lang.value) ?? { id: 'pending0', name: '' } });
   const refresh = () => {
     const d = read(); const m = measureFor(d.lang); const unit = m.unit === 'chars' ? 'characters' : 'words';
     for (const k of ['reflection', 'prayer']) {
@@ -181,7 +525,7 @@ function editPiece(id, existing) {
     problems.replaceChildren(...list.map((x) => h('div', {}, '• ', x)));
     preview.replaceChildren(h('p', { class: 'muted' }, `Preview · about ${minutes(d)} min`), h('h2', {}, d.title), h('p', { class: 'thought' }, d.thought),
       h('p', { class: 'verse' }, `${d.verse}: readers see this verse from their own Bible`),
-      ...d.reflection.split(/\n\s*\n/).map((para) => h('p', {}, para)), h('div', { class: 'prayer' }, d.prayer), h('p', { class: 'muted' }, profile?.name ?? ''));
+      ...d.reflection.split(/\n\s*\n/).map((para) => h('p', {}, para)), h('div', { class: 'prayer' }, d.prayer), h('p', { class: 'muted' }, d.author.name));
     return list;
   };
   for (const el of Object.values(f)) el.addEventListener('input', refresh);
@@ -191,7 +535,9 @@ function editPiece(id, existing) {
     if (status === 'submitted' && refresh().length) return;
     const was = existing?.status ?? 'new';
     const rev = existing ? (existing.status === 'approved' ? existing.rev + 1 : existing.rev) : 1;
-    const data = { authorUid: user.uid, author: { id: profile.authorId, name: profile.name, ...(profile.role && { role: profile.role }), ...(profile.ministry && { ministry: profile.ministry }), ...(profile.place && { place: profile.place }) },
+    // The author line is {id, name, role?, ministry?} (ADR 0051); the publisher rebuilds it from the
+    // live page, and shows 'A Manna writer' until the page is first approved.
+    const data = { authorUid: user.uid, author: pieceAuthor(profile, d.lang),
       lang: d.lang, cadence: d.cadence, date: d.date, title: d.title, verse: d.verse, passage: d.passage, reflection: d.reflection, prayer: d.prayer, thought: d.thought,
       series: d.series, care: d.care, status, rev, approvals: { editor: null, doctrine: null }, notes: existing?.notes ?? '', updatedAt: now() };
     try {
@@ -208,7 +554,8 @@ function editPiece(id, existing) {
   show(h('div', { class: 'card' },
     h('h1', {}, id ? 'Edit piece' : 'New piece'),
     existing?.status === 'approved' ? h('p', { class: 'problems' }, 'This piece is approved. Saving a change sends it back for review.') : null,
-    !profile ? h('p', { class: 'problems' }, 'First fill in "My public line".') : null,
+    !pieceAuthor(profile, 'en') ? h('p', { class: 'problems' }, 'First open "About me" and set up your page. Your pieces carry your name once a language editor approves it.') : null,
+    pieceAuthor(profile, 'en') && !snapshotFor(profile) ? h('p', { class: 'muted' }, 'Your About me page is not live yet. You can write and send pieces now. Until a language editor approves your page, your published pieces are signed ‘A Manna writer’; your name appears once it is approved.') : null,
     h('div', { class: 'row' }, h('div', {}, h('label', {}, 'Language'), f.lang), h('div', {}, h('label', {}, 'How often'), f.cadence), h('div', {}, h('label', {}, 'Release date'), f.date),
       h('button', { class: 'link', onclick: async () => { f.date.value = await nextFreeDate(f.lang.value, f.cadence.value); refresh(); } }, 'Next free date')),
     h('label', {}, 'Series'), f.series, h('label', {}, 'Title (2–8 words)'), f.title,
@@ -218,7 +565,7 @@ function editPiece(id, existing) {
     h('label', {}, "Today's Thought (one line)"), f.thought, counters.thought,
     h('label', {}, f.care, ' Care topic (grief, abuse, despair): a second editor reads it and the app adds a "talk to someone you trust" line'),
     problems,
-    h('div', { class: 'row' }, h('button', { class: 'secondary', disabled: !profile, onclick: () => save('draft') }, 'Save draft'), h('button', { class: 'primary', disabled: !profile, onclick: () => save('submitted') }, 'Send for review')),
+    h('div', { class: 'row' }, h('button', { class: 'secondary', disabled: !pieceAuthor(profile, 'en'), onclick: () => save('draft') }, 'Save draft'), h('button', { class: 'primary', disabled: !pieceAuthor(profile, 'en'), onclick: () => save('submitted') }, 'Send for review')),
     h('p', { class: 'muted' }, 'Quote Scripture only from the KJV or Tamil O.V., or give the reference. No links, phone numbers or emails.')),
   preview);
   refresh();
@@ -266,8 +613,11 @@ async function viewReview() {
     if (p.authorUid === user.uid || a.editor === user.uid || a.doctrine === user.uid) return false;
     return (roles.editor.includes(p.lang) && !a.editor) || (roles.doctrine.includes(p.lang) && !a.doctrine);
   });
+  let profiles = [];
+  try { profiles = await profileReviewCards(); } catch (e) { profiles = [h('p', { class: 'hint' }, `Could not load writer pages: ${e.message}`)]; }
   show(h('h1', {}, 'Waiting for review'),
-    mineToDo.length ? null : h('p', { class: 'muted' }, 'Nothing waiting. Thank you.'),
+    mineToDo.length || profiles.length ? null : h('p', { class: 'muted' }, 'Nothing waiting. Thank you.'),
+    ...profiles,
     ...mineToDo.map((d) => reviewCard(d.id, d.data())));
 }
 
@@ -304,6 +654,125 @@ function reviewCard(id, p) {
       asEditor && h('button', { class: 'primary', onclick: () => approve('editor') }, 'Approve as language editor'),
       asDoctrine && h('button', { class: 'primary', onclick: () => approve('doctrine') }, 'Approve as doctrine reviewer'),
       h('button', { class: 'secondary', onclick: sendBack }, 'Send back with notes')));
+}
+
+// ---- profile review (language editors, never the writer) --------------------------------
+const PROFILE_CHECKS = ['No contact or money channel', 'No self-given office', 'No attack on other churches', 'Nothing more precise than a country', 'Name and title modest'];
+const NOTE_STARTERS = [
+  'Thank you. Could you leave out the phone number? This page can\'t include ways to reach you.',
+  'Could this part say a little more about what God did? Readers find that helps most.',
+  'Please name a country rather than a city.',
+];
+
+function shownValue(field, v) {
+  if (v === '' || v == null) return '(none)';
+  if (field === 'title') return TITLE_LABELS[v] ?? v;
+  if (field === 'country') return countryName(v);
+  if (field === 'verse') return verseLabel(v);
+  if (field === 'colour') return COLOUR_NAMES[v] ?? String(v);
+  return String(v);
+}
+
+async function profileReviewCards() {
+  if (!roles.editor.length) return [];
+  const snap = await fb.getDocs(fb.query(fb.collection(db, 'profiles'), fb.where('review.state', '==', 'waiting')));
+  return snap.docs.map((d) => ({ uid: d.id, ...d.data() }))
+    .filter((p) => p.draft && !p.removal && !p.takedown) // a page being removed or taken down leaves the queue
+    .map(profileCard);
+}
+
+function profileCard(p) {
+  const diffs = profileDiff(p.live, p.draft);
+  const bioL = changedBioLangs(p.live, p.draft);
+  const block = approvalBlock(p, user.uid, roles);
+  const msg = h('p', { class: 'hint', 'aria-live': 'polite' });
+  const row = (field, before, after) => h('div', { class: 'diffrow' },
+    h('div', { class: 'k' }, fieldLabel(field)),
+    h('div', {}, h('span', { class: 'small muted' }, 'Before '), shownValue(field, before)),
+    h('div', {}, h('span', { class: 'small muted' }, 'After '),
+      field.startsWith('bios.') && before ? h('span', { lang: field.slice(5) }, ...diffWords(before, after).map((s) => (s.op === 'same' ? s.text
+        : h(s.op === 'add' ? 'ins' : 'del', {}, `[${s.op === 'add' ? 'added' : 'removed'}: ${s.text.trim()}]`, ' ')))) : shownValue(field, after)));
+  const changedFields = new Set(diffs.map((d) => d.field));
+  const unchanged = h('div', { hidden: true }, ...['name', 'title', 'role', 'ministry', 'country', 'verse', 'colour', ...Object.keys(p.draft.bios ?? {}).map((l) => `bios.${l}`)]
+    .filter((k) => !changedFields.has(k))
+    .map((k) => row(k, null, k.startsWith('bios.') ? p.draft.bios[k.slice(5)] : p.draft[k])));
+  const checks = PROFILE_CHECKS.map((t) => h('label', { class: 'check' }, h('input', { type: 'checkbox' }), t));
+  const noteField = h('select', { 'aria-label': 'Which part the note is about' },
+    ...['general', 'name', 'title', 'role', 'ministry', 'country', 'verse', ...Object.keys(p.draft.bios ?? {}).map((l) => `bios.${l}`)]
+      .map((k) => h('option', { value: k }, fieldLabel(k))));
+  const note = h('textarea', { rows: 3, placeholder: 'Note to the writer (optional when approving; a plain thank-you is welcome)' });
+  const decide = async (approve) => {
+    msg.textContent = '';
+    if (approve && checks.some((c) => !c.querySelector('input').checked)) { msg.textContent = 'Please tick every check first.'; return; }
+    try {
+      const b = fb.writeBatch(db);
+      if (approve) {
+        const u = approvalUpdate(p, user.uid, now(), note.value);
+        b.update(profileRef(p.uid), { ...u.set, ...Object.fromEntries(u.remove.map((k) => [k, fb.deleteField()])) });
+        auditIn(b, p.uid, 'approve', diffs.map((d) => d.field));
+      } else {
+        b.update(profileRef(p.uid), changesUpdate([{ field: noteField.value, text: note.value }], now()));
+        auditIn(b, p.uid, 'changes', [noteField.value]);
+      }
+      await b.commit();
+      viewReview();
+    } catch (e) { msg.textContent = e.message.startsWith('Please') ? e.message : 'Could not save the decision; try again.'; }
+  };
+  return h('div', { class: 'card profile-review' },
+    h('h2', {}, `Profile review · ${p.draft.name}${bioL.length ? ` · ${bioL.map((l) => LANG_NAMES[l]).join(', ')} bio` : ''}`),
+    h('p', { class: 'bias' }, 'Review the words, not the writer. Being a woman who teaches is never a reason to ask for changes.'),
+    h('p', {}, p.live ? `Changed: ${diffs.map((d) => fieldLabel(d.field)).join(', ') || 'nothing (sent again as it was)'}` : 'A new page: nothing of it is public yet.'),
+    h('div', { class: 'diff' }, ...diffs.map((d) => row(d.field, p.live ? d.before : null, d.after))),
+    h('button', { class: 'link', onclick: (e) => { unchanged.hidden = !unchanged.hidden; e.target.textContent = unchanged.hidden ? 'Show unchanged' : 'Hide unchanged'; } }, 'Show unchanged'),
+    unchanged,
+    h('p', { class: 'small' }, h('b', {}, 'Automatic checks: '), ...autoChecks(p.draft).map((c) => h('span', { class: c.ok ? 'ok' : 'warn' }, `${c.ok ? '✓' : '!'} ${c.text}  `))),
+    h('fieldset', {}, h('legend', {}, 'Checklist (tick all to approve)'), ...checks),
+    h('label', {}, 'Note to the writer'), noteField, note,
+    h('div', { class: 'row' }, ...NOTE_STARTERS.map((t) => h('button', { class: 'link small', onclick: () => { note.value = t; } }, `“${t.slice(0, 32)}…”`))),
+    block ? h('p', { class: 'muted' }, block) : null,
+    h('div', { class: 'row' },
+      h('button', { class: 'primary', disabled: !!block, onclick: () => decide(true) }, 'Approve'),
+      p.uid === user.uid ? null : h('button', { class: 'secondary', onclick: () => decide(false) }, 'Ask for changes')),
+    msg);
+}
+
+// ---- admin: writer pages (take-down, removal by request) ---------------------------------
+async function adminProfiles(box) {
+  const snap = await fb.getDocs(fb.collection(db, 'profiles'));
+  const rows = snap.docs.map((d) => ({ uid: d.id, ...d.data() }));
+  box.replaceChildren(...(rows.length ? rows.map((p) => adminProfileRow(p, () => adminProfiles(box))) : [h('p', { class: 'muted' }, 'No writer pages yet.')]));
+}
+
+function adminProfileRow(p, reload) {
+  const name = p.live?.name ?? p.draft?.name ?? p.name ?? '(no name yet)';
+  const st = profileStatus(p);
+  const msg = h('p', { class: 'hint', 'aria-live': 'polite' });
+  const write = async (data, action, fields) => {
+    try {
+      const b = fb.writeBatch(db);
+      b.update(profileRef(p.uid), data);
+      auditIn(b, p.uid, action, fields);
+      await b.commit(); reload();
+    } catch (e) { msg.textContent = e.message.startsWith('Please') ? e.message : 'Could not save; try again.'; }
+  };
+  const head = h('div', { class: 'row' }, h('b', {}, name), chip(st.kind, st.kind === 'waiting' ? 'Waiting for review' : st.label), h('span', { class: 'muted small' }, p.authorId));
+  if (st.kind === 'removed') return h('div', { class: 'admin-profile' }, head);
+  if (p.takedown) {
+    return h('div', { class: 'admin-profile' }, head, h('p', {}, h('b', {}, 'Reason: '), p.takedown.reason),
+      h('button', { class: 'secondary', onclick: () => write({ takedown: fb.deleteField() }, 'lift-takedown') }, 'Lift the take-down'), msg);
+  }
+  const reason = h('textarea', { rows: 2, maxlength: 500, placeholder: 'A plain reason. The writer always sees it.' });
+  const pieces = [['keep', 'Pieces stay (name line, no page)'], ['withdraw', 'Pieces are withdrawn']].map(([v, l]) => h('label', { class: 'check' }, h('input', { type: 'radio', name: `td-${p.uid}`, value: v }), l));
+  const takeDown = () => {
+    const choice = pieces.map((x) => x.querySelector('input')).find((i) => i.checked)?.value;
+    try { write({ takedown: takedownValue(user.uid, reason.value, choice, now()) }, 'takedown', [choice]); } catch (e) { msg.textContent = e.message; }
+  };
+  return h('div', { class: 'admin-profile' }, head,
+    h('details', {}, h('summary', {}, 'Take this page down'), reason, ...pieces,
+      h('button', { class: 'danger', onclick: takeDown }, 'Take down'), msg),
+    p.removal ? null : h('button', { class: 'link small', onclick: () => {
+      if (confirm(`Record that ${name} asked to be removed (for example by email)? Their pieces are withdrawn.`)) write({ removal: { at: now(), by: 'admin' } }, 'removal', ['withdraw']);
+    } }, 'Record a removal request'));
 }
 
 // ---- calendar ------------------------------------------------------------------------------
@@ -368,17 +837,20 @@ async function viewAdmin() {
     ])));
   };
   lang.onchange = load;
+  const writerPages = h('div', {}, h('p', { class: 'muted' }, 'Loading…'));
   show(h('h1', {}, 'Admin'),
     h('div', { class: 'card' }, h('h2', {}, 'Invite someone'), email,
       h('label', {}, boxes.author, ' Writer'), h('label', {}, boxes.admin, ' Admin'),
       h('p', { class: 'muted' }, 'Language editor for:'), ...edLangs,
       h('p', { class: 'muted' }, 'Doctrine reviewer for:'), ...docLangs, h('p', {}, h('button', { class: 'primary', onclick: invite }, 'Send invite'))),
     h('div', { class: 'card' }, h('h2', {}, 'People'), people),
+    h('div', { class: 'card' }, h('h2', {}, 'Writer pages'), h('p', { class: 'muted' }, 'A take-down needs a plain reason; the writer always sees it. It leaves the app and website at the next publish.'), writerPages),
     h('div', { class: 'card' }, h('h2', {}, 'Publish now'), h('p', {}, 'Pieces go out twice a day. To publish or remove something at once, open the publisher on GitHub and press "Run workflow".'),
       h('a', { href: PUBLISH_WORKFLOW_URL, target: '_blank', rel: 'noopener' }, 'Open the publisher')),
     h('div', { class: 'card' }, h('h2', {}, 'All pieces'), h('p', { class: 'muted' }, 'Withdraw takes a piece off phones at their next refresh. Delete permanently also erases it from the Desk.'), lang, list));
   load();
   loadPeople();
+  adminProfiles(writerPages).catch((e) => { writerPages.textContent = `Could not load writer pages: ${e.message}`; });
 }
 
 async function removeForever(id, p, back) {
