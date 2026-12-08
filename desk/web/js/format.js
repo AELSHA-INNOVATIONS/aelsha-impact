@@ -167,7 +167,7 @@ export const ANON_NAME = {
   'zh-Hans': '一位吗哪作者',
   de: 'Ein Manna-Autor',
   te: 'ఒక మన్నా రచయిత',
-  ml: 'ഒരു മന്നാ എഴുത്തുകാരൻ',
+  ml: 'മന്നാ എഴുത്തുകാരിൽ ഒരാൾ', // gender-neutral: "one of the Manna writers"
 };
 
 /** The consent text version a writer must have agreed to before sending a draft for review.
