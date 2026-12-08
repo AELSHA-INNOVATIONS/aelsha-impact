@@ -1,9 +1,9 @@
-// Firestore rules tests (ADR 0050). Run with the emulator:
+// Firestore rules tests (ADR 0050, 0051). Run with the emulator:
 //   npx firebase emulators:exec --only firestore --project demo-manna "node --test test/rules.test.mjs"
 import { test, before, after, beforeEach } from 'node:test';
 import { readFileSync } from 'node:fs';
 import { initializeTestEnvironment, assertSucceeds, assertFails } from '@firebase/rules-unit-testing';
-import { doc, setDoc, updateDoc, deleteDoc, getDoc, writeBatch } from 'firebase/firestore';
+import { doc, setDoc, updateDoc, deleteDoc, getDoc, writeBatch, deleteField } from 'firebase/firestore';
 
 if (!process.env.FIRESTORE_EMULATOR_HOST) {
   test('rules tests need the Firestore emulator (skipped here)', { skip: true }, () => {});
@@ -179,6 +179,146 @@ test('writers withdraw their own pieces; only admins write roles', async () => {
   await assertSucceeds(updateDoc(doc(as('writer'), 'pieces/p1'), { status: 'withdrawn' }));
   await assertFails(setDoc(doc(as('writer'), 'roles/writer'), { email: 'writer@example.org', roles: ROLES.admin }));
   await assertSucceeds(setDoc(doc(as('admin'), 'invites/p@example.org'), { roles: ROLES.writer }));
+});
+
+// ---- writer profiles (ADR 0051) ----------------------------------------------
+const POLICY = '2026-12-08';
+const DRAFT = {
+  name: 'Anitha Joseph', title: 'sis', role: 'Pastor', ministry: 'Bethel Church', country: 'IN', verse: 'JHN 3:30',
+  bios: { en: 'I came to faith at nineteen.', ta: 'நான் பத்தொன்பது வயதில் விசுவாசத்திற்கு வந்தேன்.' }, colour: 3,
+};
+const CONSENT = { at: 1, policy: POLICY, adult: true };
+const NONE = { state: 'none', notes: [], at: 1 };
+const WAITING = { state: 'waiting', notes: [], at: 2 };
+const waitingProfile = (over = {}) => ({ authorId: 'k3j9x2ab', consent: CONSENT, draft: DRAFT, review: WAITING, ...over });
+const approval = (by, draft = DRAFT) => ({ live: draft, approved: { by, at: 3 }, review: { state: 'none', notes: [], at: 3 } });
+
+test('a writer creates their own profile with a draft and consent; never live, approved or a reserved id', async () => {
+  const db = as('writer');
+  await assertFails(setDoc(doc(db, 'profiles/writer'), { authorId: 'anon', consent: CONSENT, draft: DRAFT }));
+  await assertFails(setDoc(doc(db, 'profiles/writer'), { authorId: 'k3j9x2ab', draft: DRAFT, live: DRAFT }));
+  await assertFails(setDoc(doc(db, 'profiles/writer'), { authorId: 'k3j9x2ab', draft: DRAFT, approved: { by: 'writer', at: 1 } }));
+  await assertFails(setDoc(doc(db, 'profiles/writer'), { authorId: 'k3j9x2ab', draft: { ...DRAFT, colour: 8 } }));
+  await assertFails(setDoc(doc(db, 'profiles/writer'), { authorId: 'k3j9x2ab', draft: { ...DRAFT, bios: { xx: 'Hi' } } }));
+  await assertFails(setDoc(doc(db, 'profiles/writer'), { authorId: 'k3j9x2ab', name: 'Flat line' }));
+  await assertFails(setDoc(doc(db, 'profiles/writer2'), { authorId: 'k3j9x2ab', consent: CONSENT, draft: DRAFT }));
+  await assertFails(setDoc(doc(as('taEditor'), 'profiles/taEditor'), { authorId: 'k3j9x2ab', consent: CONSENT, draft: DRAFT }));
+  await assertSucceeds(setDoc(doc(db, 'profiles/writer'), { authorId: 'k3j9x2ab', consent: CONSENT, draft: DRAFT, review: NONE }));
+});
+
+test('a draft is sent for review only with consent to the current policy, and can be called back', async () => {
+  await put('profiles/writer', { authorId: 'k3j9x2ab', draft: DRAFT, review: NONE });
+  const db = as('writer');
+  await assertFails(updateDoc(doc(db, 'profiles/writer'), { review: WAITING })); // no consent
+  await assertFails(updateDoc(doc(db, 'profiles/writer'), { consent: { ...CONSENT, policy: '2026-01-01' }, review: WAITING }));
+  await assertFails(updateDoc(doc(db, 'profiles/writer'), { consent: { ...CONSENT, adult: false }, review: WAITING }));
+  await assertSucceeds(updateDoc(doc(db, 'profiles/writer'), { consent: CONSENT, review: WAITING }));
+  await assertFails(updateDoc(doc(db, 'profiles/writer'), { draft: { ...DRAFT, name: 'Changed while waiting' } }));
+  await assertSucceeds(updateDoc(doc(db, 'profiles/writer'), { review: NONE }));
+  await assertSucceeds(updateDoc(doc(db, 'profiles/writer'), { draft: { ...DRAFT, name: 'Anitha J.' } }));
+});
+
+test('the author can never write live, approved, takedown or removal.done', async () => {
+  await put('profiles/writer', waitingProfile());
+  const db = as('writer');
+  await assertFails(updateDoc(doc(db, 'profiles/writer'), { live: DRAFT }));
+  await assertFails(updateDoc(doc(db, 'profiles/writer'), approval('writer')));
+  await assertFails(updateDoc(doc(db, 'profiles/writer'), { takedown: { at: 1, by: 'writer', reason: 'x', pieces: 'keep' } }));
+  await assertFails(updateDoc(doc(db, 'profiles/writer'), { removal: { at: 1, pieces: 'anon', by: 'writer', done: 2 } }));
+  await assertFails(updateDoc(doc(db, 'profiles/writer'), { authorId: 'other123' }));
+  await assertFails(deleteDoc(doc(db, 'profiles/writer')));
+  await assertFails(deleteDoc(doc(as('admin'), 'profiles/writer')));
+});
+
+test('an editor who is not the author approves by copying draft to live exactly; legacy fields go', async () => {
+  const taOnly = { ...DRAFT, bios: { ta: DRAFT.bios.ta } };
+  await put('profiles/writer', waitingProfile({ draft: taOnly, name: 'Pr. A', role: 'Pastor', place: 'Madurai' }));
+  const ed = as('taEditor');
+  await assertFails(updateDoc(doc(ed, 'profiles/writer'), approval('taEditor', taOnly))); // legacy fields left in place
+  const legacyGone = { name: deleteField(), role: deleteField(), place: deleteField() };
+  await assertFails(updateDoc(doc(ed, 'profiles/writer'), { ...approval('taEditor', { ...taOnly, name: 'Edited by editor' }), ...legacyGone }));
+  await assertFails(updateDoc(doc(ed, 'profiles/writer'), { ...approval('someoneElse', taOnly), ...legacyGone }));
+  await assertFails(updateDoc(doc(as('writer2'), 'profiles/writer'), { ...approval('writer2', taOnly), ...legacyGone })); // not an editor
+  await assertSucceeds(updateDoc(doc(ed, 'profiles/writer'), { ...approval('taEditor', taOnly), ...legacyGone }));
+});
+
+test('nobody approves their own profile, and only a waiting draft is approved', async () => {
+  await put('roles/writer', { email: 'writer@example.org', roles: { ...ROLES.writer, editor: ['ta', 'en'] } });
+  await put('profiles/writer', waitingProfile());
+  await assertFails(updateDoc(doc(as('writer'), 'profiles/writer'), approval('writer')));
+  await put('profiles/writer2', waitingProfile({ review: NONE }));
+  await assertFails(updateDoc(doc(as('taEditor'), 'profiles/writer2'), approval('taEditor')));
+});
+
+test('a changed bio needs an editor of that language; other changes any editor', async () => {
+  await put('profiles/writer', waitingProfile());
+  await assertFails(updateDoc(doc(as('enEditor'), 'profiles/writer'), approval('enEditor'))); // adds a ta bio
+  await put('roles/both', { email: 'both@example.org', roles: { ...ROLES.writer, author: false, editor: ['en', 'ta'] } });
+  await assertSucceeds(updateDoc(doc(as('both'), 'profiles/writer'), approval('both')));
+  // a name-only change after that: any editor
+  const renamed = { ...DRAFT, name: 'Anitha J.' };
+  await put('profiles/writer', { ...waitingProfile({ draft: renamed }), live: DRAFT, approved: { by: 'both', at: 3 } });
+  await assertSucceeds(updateDoc(doc(as('enEditor'), 'profiles/writer'), approval('enEditor', renamed)));
+});
+
+test('asking for changes needs at least one note', async () => {
+  await put('profiles/writer', waitingProfile());
+  const ed = as('enEditor');
+  await assertFails(updateDoc(doc(ed, 'profiles/writer'), { review: { state: 'changes', notes: [], at: 4 } }));
+  await assertFails(updateDoc(doc(ed, 'profiles/writer'), { review: { state: 'changes', notes: [{ field: 'bio', text: 'x' }], at: 4 }, draft: { ...DRAFT, name: 'X' } }));
+  await assertSucceeds(updateDoc(doc(ed, 'profiles/writer'), { review: { state: 'changes', notes: [{ field: 'bios.en', text: 'Could you leave out the number?' }], at: 4 } }));
+  // the writer edits and sends it again (notes kept or cleared)
+  await assertSucceeds(updateDoc(doc(as('writer'), 'profiles/writer'), { draft: { ...DRAFT, name: 'Anitha J.' } }));
+  await assertSucceeds(updateDoc(doc(as('writer'), 'profiles/writer'), { review: { state: 'waiting', notes: [], at: 5 } }));
+});
+
+test('removal: the writer asks and may cancel until the publisher marks it done', async () => {
+  await put('profiles/writer', { authorId: 'k3j9x2ab', consent: CONSENT, draft: DRAFT, live: DRAFT, review: NONE });
+  const db = as('writer');
+  await assertFails(updateDoc(doc(db, 'profiles/writer'), { removal: { at: 5, pieces: 'keep', by: 'writer' } }));
+  await assertFails(updateDoc(doc(db, 'profiles/writer'), { removal: { at: 5, pieces: 'anon', by: 'admin' } }));
+  await assertSucceeds(updateDoc(doc(db, 'profiles/writer'), { removal: { at: 5, pieces: 'anon', by: 'writer' } }));
+  await assertFails(updateDoc(doc(db, 'profiles/writer'), { review: WAITING })); // nothing goes for review meanwhile
+  await assertSucceeds(updateDoc(doc(db, 'profiles/writer'), { removal: deleteField() }));
+  await put('profiles/writer', { authorId: 'k3j9x2ab', removal: { at: 5, pieces: 'withdraw', by: 'writer', done: 6 } });
+  await assertFails(updateDoc(doc(db, 'profiles/writer'), { removal: deleteField() }));
+  await assertFails(updateDoc(doc(db, 'profiles/writer'), { draft: DRAFT }));
+  await assertFails(updateDoc(doc(as('admin'), 'profiles/writer'), { removal: deleteField() }));
+});
+
+test('admins take a page down with a reason, and may record a removal; editors and writers cannot', async () => {
+  await put('profiles/writer', { authorId: 'k3j9x2ab', consent: CONSENT, draft: DRAFT, live: DRAFT, review: NONE });
+  const td = (over = {}) => ({ takedown: { at: 7, by: 'admin', reason: 'Asked by the writer\'s church elders', pieces: 'keep', ...over } });
+  await assertFails(updateDoc(doc(as('taEditor'), 'profiles/writer'), td({ by: 'taEditor' })));
+  await assertFails(updateDoc(doc(as('writer'), 'profiles/writer'), td({ by: 'writer' })));
+  await assertFails(updateDoc(doc(as('admin'), 'profiles/writer'), td({ reason: '' })));
+  await assertFails(updateDoc(doc(as('admin'), 'profiles/writer'), td({ reason: 'x'.repeat(501) })));
+  await assertFails(updateDoc(doc(as('admin'), 'profiles/writer'), td({ pieces: 'anon' })));
+  await assertFails(updateDoc(doc(as('admin'), 'profiles/writer'), { ...td(), live: { ...DRAFT, name: 'X' } }));
+  await assertSucceeds(updateDoc(doc(as('admin'), 'profiles/writer'), td()));
+  await assertFails(updateDoc(doc(as('writer'), 'profiles/writer'), { takedown: deleteField() }));
+  await assertSucceeds(updateDoc(doc(as('admin'), 'profiles/writer'), { takedown: deleteField() }));
+  await assertSucceeds(updateDoc(doc(as('admin'), 'profiles/writer'), { removal: { at: 8, by: 'admin' } })); // no choice: withdraw
+});
+
+test('a legacy flat profile keeps working until its first approval', async () => {
+  await put('profiles/writer', { authorId: 'k3j9x2abcd', name: 'Pr. A', role: 'Pastor', ministry: 'Bethel', place: 'Madurai' });
+  const db = as('writer');
+  await assertFails(updateDoc(doc(db, 'profiles/writer'), { name: 'Pr. B' }));
+  await assertSucceeds(updateDoc(doc(db, 'profiles/writer'), { consent: CONSENT, draft: DRAFT, review: WAITING }));
+  await assertSucceeds(getDoc(doc(as('taEditor'), 'profiles/writer')));
+});
+
+test('profile audit records are create-only, by the signed-in person', async () => {
+  await put('profiles/writer', waitingProfile());
+  const db = as('taEditor');
+  await assertFails(setDoc(doc(db, 'profiles/writer/audit/a1'), { at: 1, by: 'writer', action: 'approve', fields: ['name'] }));
+  await assertSucceeds(setDoc(doc(db, 'profiles/writer/audit/a1'), { at: 1, by: 'taEditor', action: 'approve', fields: ['name'] }));
+  await assertFails(setDoc(doc(db, 'profiles/writer/audit/a1'), { at: 2, by: 'taEditor', action: 'approve', fields: [] }));
+  await assertFails(updateDoc(doc(as('admin'), 'profiles/writer/audit/a1'), { action: 'x' }));
+  await assertFails(deleteDoc(doc(as('admin'), 'profiles/writer/audit/a1')));
+  await assertSucceeds(getDoc(doc(as('writer'), 'profiles/writer/audit/a1')));
+  await assertFails(getDoc(doc(as('writer2'), 'profiles/writer/audit/a1')));
 });
 
 function assert(ok) { if (!ok) throw new Error('assertion failed'); }
