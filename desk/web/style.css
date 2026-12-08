@@ -59,8 +59,8 @@ fieldset { border:1px solid var(--line); border-radius:12px; margin:12px 0; padd
 .c4 { background:#E3DAF2; } .c5 { background:#CDEBE6; } .c6 { background:#F8DCC8; } .c7 { background:#E2E0D8; }
 .mono { width:44px; height:44px; border-radius:50%; display:inline-flex; align-items:center; justify-content:center; color:#1C1B1F; font-weight:600; flex:none; }
 .mono.big { width:72px; height:72px; font-size:26px; margin:8px auto; display:flex; }
-.mono.web { color:#fff; } .w0 { background:#1F4E79; } .w1 { background:#8A5D12; } .w2 { background:#55703A; } .w3 { background:#8A6A4A; }
-.w4 { background:#173A5A; } .w5 { background:#514943; } .w6 { background:#7A5A3E; } .w7 { background:#14263A; }
+.mono.web { color:#fff; } .w0 { background:#2F4A2A; } .w1 { background:#23415E; } .w2 { background:#5A4416; } .w3 { background:#5E2A33; }
+.w4 { background:#433463; } .w5 { background:#1F4A44; } .w6 { background:#5E3519; } .w7 { background:#45433C; }
 .pv-frame { max-width:360px; margin:8px auto; }
 .sheet, .site-box { border:1px solid var(--line); border-radius:16px; padding:16px; background:#fff; font-family:Georgia, "Noto Serif", "Noto Serif Tamil", serif; }
 .sheet.large, .site-box.large { font-size:21px; }
