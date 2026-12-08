@@ -10,6 +10,7 @@ rules_version = '2';
 // profiles/{uid}: { authorId, consent, draft, live, review, approved, removal, takedown }
 //                (ADR 0051; legacy flat name/role/ministry/place until the first approval)
 // profiles/{uid}/audit/{id}: { at, by, action, fields }  create-only
+// authorIds/{id}: { uid }  claims an authorId, created with the profile; never changed
 // pieces/{id}:   see PIECE below
 // slots/{lang_cadence_key}: { pieceId }  one approved piece per calendar slot
 // audit/{id}:    append-only record of every state change
@@ -59,6 +60,13 @@ service cloud.firestore {
     function titles() { return ['', 'pastor', 'rev', 'bro', 'sis', 'evangelist', 'elder', 'fr']; }
     function legacyKeys() { return ['name', 'role', 'ministry', 'place']; }
     function isEditorAny() { return hasRoleDoc() && me().editor is list && me().editor.size() > 0; }
+    // A time a person writes (ms since the epoch) must be within 5 minutes of the server's.
+    function recent(t) {
+      return t is int && t >= request.time.toMillis() - 300000 && t <= request.time.toMillis() + 300000;
+    }
+    function profileActions() {
+      return ['consent', 'submit', 'withdraw-request', 'removal', 'cancel-removal', 'approve', 'changes', 'takedown', 'lift-takedown'];
+    }
     function changed(k) { return request.resource.data.diff(resource.data).affectedKeys().hasAny([k]); }
     function optLine(v) { return v == null || (v is string && v.size() <= 120); }
     function bioOk(b, k) { return !(k in b) || (b[k] is string && b[k].size() > 0 && b[k].size() <= 1600); }
@@ -86,14 +94,14 @@ service cloud.firestore {
     }
     function validReview(r) {
       return r is map && r.keys().hasOnly(['state', 'notes', 'at']) && r.state in ['none', 'waiting', 'changes']
-        && (!('notes' in r) || r.notes is list);
+        && (!('notes' in r) || r.notes is list) && recent(r.get('at', null));
     }
     function validRemoval(r, by) {
-      return r is map && r.keys().hasOnly(['at', 'pieces', 'by']) && r.at is int && r.by == by
+      return r is map && r.keys().hasOnly(['at', 'pieces', 'by']) && recent(r.at) && r.by == by
         && (!('pieces' in r) || r.pieces in ['withdraw', 'anon']);
     }
     function validTakedown(t) {
-      return t is map && t.keys().hasOnly(['at', 'by', 'reason', 'pieces']) && t.at is int
+      return t is map && t.keys().hasOnly(['at', 'by', 'reason', 'pieces']) && recent(t.at)
         && t.by == request.auth.uid && t.reason is string && t.reason.size() >= 1 && t.reason.size() <= 500
         && t.pieces in ['keep', 'withdraw'];
     }
@@ -107,19 +115,39 @@ service cloud.firestore {
         && d.consent.policy == currentPolicy() && !('removal' in d) && !('takedown' in d);
     }
 
+    // The new profile's authorId is claimed in the same batch: nobody can take an id in use.
+    function claimsAuthorId(id) {
+      return !exists(/databases/$(db)/documents/authorIds/$(id))
+        && getAfter(/databases/$(db)/documents/authorIds/$(id)).data.uid == request.auth.uid;
+    }
+
+    match /authorIds/{id} {
+      allow read: if isAdmin();
+      // The writer, with their profile in the same batch; or an admin protecting a profile
+      // created before the claims existed.
+      allow create: if signedIn() && request.resource.data.keys().hasOnly(['uid'])
+        && ((request.resource.data.uid == request.auth.uid
+            && getAfter(/databases/$(db)/documents/profiles/$(request.auth.uid)).data.authorId == id)
+          || (isAdmin() && get(/databases/$(db)/documents/profiles/$(request.resource.data.uid)).data.authorId == id));
+      allow update, delete: if false;
+    }
+
     match /profiles/{uid} {
-      allow read: if hasRoleDoc();
-      allow create: if isAuthor() && request.auth.uid == uid && newProfile(request.resource.data);
+      allow read: if signedIn() && (request.auth.uid == uid || isEditorAny() || isAdmin());
+      allow create: if isAuthor() && request.auth.uid == uid && newProfile(request.resource.data)
+        && claimsAuthorId(request.resource.data.authorId);
       allow update: if signedIn() && request.resource.data.authorId == resource.data.authorId
         && (authorProfileEdit(uid) || approveProfile(uid) || askProfileChanges(uid) || adminTakedown() || adminRemoval());
       allow delete: if false;
 
       match /audit/{id} {
         allow read: if isAdmin() || (signedIn() && request.auth.uid == uid);
-        allow create: if hasRoleDoc() && request.resource.data.by == request.auth.uid
+        allow create: if signedIn() && (request.auth.uid == uid || isEditorAny() || isAdmin())
+          && request.resource.data.by == request.auth.uid
           && request.resource.data.keys().hasOnly(['at', 'by', 'action', 'fields'])
           && request.resource.data.keys().hasAll(['at', 'by', 'action'])
-          && request.resource.data.action is string;
+          && recent(request.resource.data.at)
+          && request.resource.data.action in profileActions();
       }
     }
 
@@ -127,7 +155,7 @@ service cloud.firestore {
       return d.keys().hasOnly(['authorId', 'consent', 'draft', 'review'])
         && d.authorId is string && d.authorId.matches('^[a-z0-9]{4,32}$') && !(d.authorId in ['anon', 'aelsha'])
         && (!('draft' in d) || validDraft(d.draft))
-        && (!('consent' in d) || validConsent(d.consent))
+        && (!('consent' in d) || (validConsent(d.consent) && recent(d.consent.at)))
         && (!('review' in d) || (validReview(d.review) && (d.review.state == 'none'
           || (d.review.state == 'waiting' && submittable(d)))));
     }
@@ -138,7 +166,7 @@ service cloud.firestore {
       return isAuthor() && request.auth.uid == uid && !removalDone(before)
         && after.diff(before).affectedKeys().hasOnly(['draft', 'consent', 'review', 'removal'])
         && (!changed('draft') || (validDraft(after.draft) && stateOf(before) != 'waiting'))
-        && (!changed('consent') || validConsent(after.consent))
+        && (!changed('consent') || (validConsent(after.consent) && recent(after.consent.at)))
         && (!changed('review') || (validReview(after.review)
           && (after.review.get('notes', []) == [] || after.review.get('notes', []) == before.get('review', {}).get('notes', []))
           && ((stateOf(before) in ['none', 'changes'] && after.review.state == 'waiting' && submittable(after))
@@ -156,7 +184,7 @@ service cloud.firestore {
         && stateOf(before) == 'waiting' && !('removal' in before) && !('takedown' in before)
         && after.diff(before).affectedKeys().hasOnly(['live', 'approved', 'review', 'name', 'role', 'ministry', 'place'])
         && after.live == before.draft && after.draft == before.draft
-        && after.approved.keys().hasOnly(['by', 'at']) && after.approved.by == request.auth.uid && after.approved.at is int
+        && after.approved.keys().hasOnly(['by', 'at']) && after.approved.by == request.auth.uid && recent(after.approved.at)
         && validReview(after.review) && after.review.state == 'none'
         && !after.keys().hasAny(legacyKeys())
         && newBios.diff(oldBios).affectedKeys().hasOnly(me().editor);

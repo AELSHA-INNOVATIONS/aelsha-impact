@@ -5,9 +5,9 @@ import assert from 'node:assert/strict';
 import {
   normaliseDraft, startingDraft, needsConsent, profileDiff, changedBioLangs, diffWords, profileStatus,
   approvalBlock, approvalUpdate, changesUpdate, removalValue, takedownValue, snapshotFor, bioLangs,
-  monogram, counter, bioCounter, kindHints, bioHints, autoChecks, verseRef, verseLabel, countryOptions,
+  monogram, counter, bioCounter, kindHints, bioHints, autoChecks, verseRef, verseLabel, countryOptions, pieceAuthor,
 } from '../web/js/about.js';
-import { PROFILE_POLICY, validateProfile, validate, COUNTRIES } from '../web/js/format.js';
+import { PROFILE_POLICY, validateProfile, validate, COUNTRIES, ANON_NAME } from '../web/js/format.js';
 
 const DRAFT = {
   name: 'Anitha Joseph', title: 'sis', role: 'Pastor', ministry: 'Bethel Church', country: 'IN', verse: 'JHN 3:30',
@@ -103,11 +103,15 @@ test('asking for changes needs a note; removal needs a choice; a take-down needs
   assert.deepEqual(takedownValue('admin', ' Asked by the church ', 'keep', 7), { at: 7, by: 'admin', reason: 'Asked by the church', pieces: 'keep' });
 });
 
-test('the piece author line is {id, name, role?, ministry?} from live, then legacy, then the draft name', () => {
+test('the piece author line is {id, name, role?, ministry?} from live, then legacy; never the unreviewed draft', () => {
   assert.deepEqual(snapshotFor({ authorId: 'k3j9x2ab', live: DRAFT, draft: { ...DRAFT, name: 'Unreviewed' } }),
     { id: 'k3j9x2ab', name: 'Anitha Joseph', role: 'Pastor', ministry: 'Bethel Church' });
   assert.deepEqual(snapshotFor({ authorId: 'k3j9x2ab', name: 'Pr. A', place: 'Madurai' }), { id: 'k3j9x2ab', name: 'Pr. A' });
-  assert.deepEqual(snapshotFor({ authorId: 'k3j9x2ab', draft: { ...DRAFT, role: null, ministry: ' ' } }), { id: 'k3j9x2ab', name: 'Anitha Joseph' });
+  assert.equal(snapshotFor({ authorId: 'k3j9x2ab', draft: { ...DRAFT, role: null, ministry: ' ' } }), null);
+  // Until the first approval a piece carries the anonymous line, in its language.
+  assert.deepEqual(pieceAuthor({ authorId: 'k3j9x2ab', draft: DRAFT }, 'ta'), { id: 'anon', name: ANON_NAME.ta });
+  assert.deepEqual(pieceAuthor({ authorId: 'k3j9x2ab', live: DRAFT }, 'ta'), { id: 'k3j9x2ab', name: 'Anitha Joseph', role: 'Pastor', ministry: 'Bethel Church' });
+  assert.equal(pieceAuthor(null, 'en'), null);
   assert.equal(snapshotFor({ authorId: 'k3j9x2ab' }), null);
   assert.equal(snapshotFor(null), null);
   const piece = { lang: 'en', cadence: 'daily', date: '2027-01-04', title: 'Peace that guards', verse: 'PHP 4:6-7',

@@ -23,7 +23,8 @@ const enc = (v) => {
   if (Array.isArray(v)) return { arrayValue: { values: v.map(enc) } };
   return { mapValue: { fields: Object.fromEntries(Object.entries(v).map(([k, x]) => [k, enc(x)])) } };
 };
-const doc = (coll, id, data) => ({ document: { name: `projects/aelsha-manna/databases/(default)/documents/${coll}/${id}`, fields: enc(data).mapValue.fields }, readTime: '2027-01-30T06:00:00Z' });
+const UPDATED = '2027-01-29T10:00:00.123456Z';
+const doc = (coll, id, data) => ({ document: { name: `projects/aelsha-manna/databases/(default)/documents/${coll}/${id}`, fields: enc(data).mapValue.fields, updateTime: UPDATED }, readTime: '2027-01-30T06:00:00Z' });
 
 const piece = (date, status, over = {}) => ({
   authorUid: 'firebaseUid', author: { id: 'a17x', name: 'Pr. A' }, lang: 'en', cadence: 'daily', date,
@@ -53,7 +54,8 @@ const DB = {
 };
 
 const SITE = 'https://leafline-files.web.app';
-function fakeFetch(calls, deployed = new Map(), db = DB, commits = []) {
+// onCommit(writes) may return a failed response (e.g. a precondition that no longer holds).
+function fakeFetch(calls, deployed = new Map(), db = DB, commits = [], onCommit = () => null) {
   return async (url, init) => {
     calls.push({ url, init });
     if (url.startsWith(SITE)) {
@@ -61,6 +63,8 @@ function fakeFetch(calls, deployed = new Map(), db = DB, commits = []) {
       return text ? { ok: true, status: 200, text: async () => text } : { ok: false, status: 404, text: async () => '' };
     }
     if (url.endsWith(':commit')) {
+      const failed = onCommit(JSON.parse(init.body).writes);
+      if (failed) return failed;
       commits.push(...JSON.parse(init.body).writes);
       return { ok: true, status: 200, json: async () => ({}) };
     }
@@ -228,14 +232,14 @@ const PROFILE_DB = () => ({
   },
 });
 
-async function publishProfiles(db = PROFILE_DB()) {
+async function publishProfiles(db = PROFILE_DB(), onCommit = undefined) {
   const outDir = join(await mkdtemp(join(tmpdir(), 'manna-')), 'site');
   const calls = [];
   const commits = [];
   const logs = [];
   await run({
     env: { GOOGLE_OAUTH_ACCESS_TOKEN: 'tok123', MANNA_SIGNING_KEY: priv, MANNA_FILES_SITE: 'leafline-files' },
-    fetchFn: fakeFetch(calls, new Map(), db, commits), outDir, now: NOW, log: (m) => logs.push(m),
+    fetchFn: fakeFetch(calls, new Map(), db, commits, onCommit), outDir, now: NOW, log: (m) => logs.push(m),
   });
   return { outDir, calls, commits, logs };
 }
@@ -273,7 +277,8 @@ test('removal: pieces withdrawn or made anonymous, then the profile keeps only a
   assert.deepEqual(byName[`${root}/pieces/byAnon`].updateMask.fieldPaths, ['author']);
   assert.equal(byName[`${root}/pieces/byLive`], undefined);
   const prof = byName[`${root}/profiles/uidGone`];
-  assert.deepEqual(prof.updateMask.fieldPaths, ['draft', 'live', 'consent', 'review', 'approved', 'name', 'role', 'ministry', 'place', 'removal.done']);
+  assert.deepEqual(prof.updateMask.fieldPaths, ['draft', 'live', 'consent', 'review', 'approved', 'takedown', 'name', 'role', 'ministry', 'place', 'removal.done']);
+  assert.deepEqual(prof.currentDocument, { updateTime: UPDATED }, 'erases only the profile as it was read');
   assert.deepEqual(Object.keys(prof.update.fields), ['removal']);
   assert.equal(prof.update.fields.removal.mapValue.fields.done.integerValue, String(NOW.getTime()));
   const audit = commits.find((w) => w.update.name.startsWith(`${root}/profiles/uidGone/audit/`));
@@ -299,4 +304,49 @@ test('the next run after a removal gives the same files and writes nothing', asy
   for (const f of (await walk(join(first.outDir, 'public/manna'))).map((x) => x.slice(first.outDir.length + 1))) {
     assert.equal(JSON.parse(await readFile(join(second.outDir, f), 'utf8')).payload, JSON.parse(await readFile(join(first.outDir, f), 'utf8')).payload, f);
   }
+});
+
+test('a finished removal also deletes a take-down', async () => {
+  const db = PROFILE_DB();
+  db.profiles.uidGone.takedown = { at: Date.parse('2027-01-19T00:00:00Z'), by: 'adm', reason: 'Asked by the church', pieces: 'keep' };
+  const { commits } = await publishProfiles(db);
+  const prof = commits.find((w) => w.update.name.endsWith('/profiles/uidGone'));
+  assert.ok(prof.updateMask.fieldPaths.includes('takedown'));
+  assert.ok(!('takedown' in prof.update.fields));
+  const audit = commits.find((w) => w.update.name.includes('/profiles/uidGone/audit/'));
+  assert.ok(audit.update.fields.fields.arrayValue.values.some((v) => v.stringValue === 'takedown'));
+});
+
+test('a removal cancelled after the read wins: none of that writer\'s writes are committed, others still are', async () => {
+  // The writer cancels between the publisher's read and its commit, so the profile's
+  // updateTime no longer matches and Firestore refuses the whole commit for that writer.
+  const onCommit = (writes) => (writes.some((w) => w.currentDocument?.updateTime && w.update.name.endsWith('/profiles/uidGone'))
+    ? { ok: false, status: 400, json: async () => ({ error: { status: 'FAILED_PRECONDITION' } }) } : null);
+  const { commits, logs } = await publishProfiles(PROFILE_DB(), onCommit);
+  assert.ok(!commits.some((w) => w.update.name.endsWith('/pieces/byGone')), 'the piece is not withdrawn');
+  assert.ok(!commits.some((w) => w.update.name.includes('/profiles/uidGone')), 'the profile is not erased');
+  assert.ok(commits.some((w) => w.update.name.endsWith('/profiles/uidAnon')), 'other removals finish');
+  assert.ok(logs.some((l) => /gone1234.*changed/.test(l)), logs.join('\n'));
+});
+
+test('a writer-set removal time is clamped to now when it becomes a piece updatedAt', async () => {
+  const db = PROFILE_DB();
+  db.profiles.uidGone.removal.at = 9e15; // far future, still a valid integer
+  const { commits, outDir } = await publishProfiles(db);
+  const w = commits.find((x) => x.update.name.endsWith('/pieces/byGone'));
+  assert.ok(Number(w.update.fields.updatedAt.integerValue) <= NOW.getTime());
+  const idx = verifyEnvelope(await readFile(join(outDir, 'public/manna/en/index.json'), 'utf8'), pub);
+  assert.ok(Date.parse(idx.generated) <= NOW.getTime());
+});
+
+test('authorIds claims are read: a profile squatting a claimed id gets no entry and its pieces show anonymously', async () => {
+  const db = PROFILE_DB();
+  db.authorIds = { live1234: { uid: 'uidLive' } };
+  db.profiles.uidSquat = { authorId: 'live1234', live: { ...LIVE, name: 'Impostor' }, approved: { by: 'ed1', at: 1 } };
+  db.pieces.bySquat = piece('2027-01-24', 'approved', { authorUid: 'uidSquat', author: { id: 'live1234', name: 'Impostor' } });
+  const { outDir } = await publishProfiles(db);
+  const authors = verifyEnvelope(await readFile(join(outDir, 'public/manna/en/authors.json'), 'utf8'), pub);
+  assert.deepEqual(authors.authors.map((a) => [a.id, a.name]), [['live1234', 'Anitha Joseph']]);
+  const month = verifyEnvelope(await readFile(join(outDir, 'public/manna/en/2027-01.json'), 'utf8'), pub);
+  assert.deepEqual(month.entries.find((e) => e.id === 'en-bySquat').author, { id: 'anon', name: 'A Manna writer' });
 });

@@ -205,3 +205,57 @@ test('an authors.json over 256 KB fails the run, naming the language', () => {
   assert.throws(() => buildFiles(pieces, { ...opts, profiles }), (e) => e instanceof TooBigError
     && /manna\/ta\/authors\.json \(language ta, authors\)/.test(e.message) && e.message.includes(String(MAX_BYTES)) && /bios/.test(e.message));
 });
+
+// ---- review findings: timestamps, unreviewed lines, authorId claims ----------------------
+const generatedOk = (files) => {
+  for (const [path, text] of files) {
+    const g = Date.parse(verifyEnvelope(text, pub).generated);
+    assert.ok(Number.isFinite(g) && g <= NOW.getTime(), `${path} generated ${g}`);
+  }
+};
+
+test('writer-controlled profile times never throw and never push generated past now', () => {
+  for (const bad of [1e300, Number.MAX_VALUE, -5, NaN, Infinity, '9999-12-31T00:00:00Z', 'garbage', T('2027-06-01T00:00:00Z')]) {
+    const removal = [{ ...PROFILES[0], removal: { at: bad, pieces: 'anon', by: 'writer' } }, PROFILES[1]];
+    generatedOk(buildFiles(PIECES, { ...opts, profiles: removal }).files);
+    const approved = [{ ...PROFILES[0], approved: { by: 'edUid', at: bad } }, PROFILES[1]];
+    generatedOk(buildFiles(PIECES, { ...opts, profiles: approved }).files);
+    const takedown = [{ ...PROFILES[0], takedown: { at: bad, by: 'adm', reason: 'x', pieces: 'keep' } }];
+    generatedOk(buildFiles(PIECES, { ...opts, profiles: takedown }).files);
+    const done = [{ uid: 'uA', authorId: 'zeta1234', removal: { at: bad, done: bad, pieces: 'anon' } }];
+    generatedOk(buildFiles(PIECES, { ...opts, profiles: done }).files);
+    for (const w of authorStates(removal, { now: NOW }).withdrawnAuthors) assert.ok(w.at >= 0 && w.at <= NOW.getTime());
+  }
+});
+
+test('a profile with neither a live page nor a legacy line publishes its pieces as anonymous, never the draft name', () => {
+  const draftOnly = { uid: 'uA', authorId: 'zeta1234', draft: live({ name: 'Unreviewed Name' }), review: { state: 'waiting' } };
+  const stored = piece('en-1', '2027-01-04', 'uA', { author: { id: 'zeta1234', name: 'Unreviewed Name', role: 'Self-made Bishop' } });
+  const { files } = buildFiles([stored], { ...opts, profiles: [draftOnly] });
+  assert.deepEqual(read(files, 'manna/en/2027-01.json').entries[0].author, { id: 'anon', name: ANON_NAME.en });
+  assert.ok(![...files.values()].some((t) => t.includes('Unreviewed') || t.includes('Bishop')));
+  // an invalid live page with no legacy line: anonymous too
+  const bad = { ...profile('uA', 'zeta1234', { live: live({ ministry: 'see www.bethel.org' }) }) };
+  const b = buildFiles([stored], { ...opts, profiles: [bad] }).files;
+  assert.deepEqual(read(b, 'manna/en/2027-01.json').entries[0].author, { id: 'anon', name: ANON_NAME.en });
+});
+
+test('a claimed authorId: only the claiming profile is trusted; a squatter gets no entry, no line and cannot withdraw the id', () => {
+  const claims = new Map([['zeta1234', 'uA']]);
+  const squatter = profile('uS', 'zeta1234', { live: live({ name: 'Impostor' }) });
+  const pieces = [...PIECES.slice(0, 1), piece('en-9', '2027-01-09', 'uS')];
+  const { files, authorProblems } = buildFiles(pieces, { ...opts, profiles: [PROFILES[0], squatter], authorIds: claims });
+  assert.deepEqual(read(files, 'manna/en/authors.json').authors.map((a) => [a.id, a.name]), [['zeta1234', 'Anitha Joseph']]);
+  assert.deepEqual(read(files, 'manna/en/2027-01.json').entries.map((e) => e.author.name), ['Anitha Joseph', ANON_NAME.en]);
+  assert.ok(![...files.values()].some((t) => t.includes('Impostor')));
+  assert.ok(authorProblems.some((p) => p.id === 'zeta1234' && /claim/.test(p.problems.join())));
+  // the squatter asking for removal does not list the real writer's id as withdrawn
+  const leaving = { ...squatter, removal: { at: T('2027-01-20T00:00:00Z'), pieces: 'withdraw', by: 'writer' } };
+  const w = buildFiles(pieces, { ...opts, profiles: [PROFILES[0], leaving], authorIds: claims }).files;
+  assert.deepEqual(read(w, 'manna/en/index.json').withdrawnAuthors, []);
+  assert.deepEqual(read(w, 'manna/en/index.json').withdrawn, ['en-9']);
+  assert.deepEqual(read(w, 'manna/en/authors.json').authors.map((a) => a.id), ['zeta1234']);
+  // without a claim (legacy), a duplicate still gets no entry for anyone
+  const legacy = buildFiles(pieces, { ...opts, profiles: [PROFILES[0], squatter] }).files;
+  assert.equal(legacy.has('manna/en/authors.json'), false);
+});

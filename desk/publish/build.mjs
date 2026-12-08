@@ -80,6 +80,12 @@ export function toMs(v) {
 }
 const stampOf = (p) => Math.max(toMs(p.updatedAt), toMs(p.approvedAt));
 
+/** A writer-controlled time (profiles): ms in (0, nowMs], anything else (future, negative, not a number) 0 or nowMs. */
+export function clampMs(v, nowMs) {
+  const t = toMs(v);
+  return Number.isFinite(t) && t > 0 ? Math.min(t, nowMs) : 0;
+}
+
 /** Why a piece may not be published, or null. The publisher trusts no query. */
 export function approvalProblem(p) {
   const a = p.approvals ?? {};
@@ -105,16 +111,21 @@ const isMap = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 /**
  * What each profile means for this publish (ADR 0051). profiles: Firestore
  * profiles/{uid} documents as { uid, authorId, live?, approved?, removal?,
- * takedown?, name?, role?, ministry? (legacy) }. Returns
+ * takedown?, name?, role?, ministry? (legacy) }. authorIds: Map<authorId, uid> from the
+ * authorIds/{id} claim docs; when an id is claimed, only the claiming profile is trusted.
+ * Every profile time is clamped to (0, now], so a writer cannot push `generated` ahead.
+ * Returns
  *   byUid: Map<uid, { authorId, pieces: 'publish'|'withdraw'|'anon'|'keep', snapshot, live, stamp, gone }>
  *   withdrawnAuthors: [{ id, at }] (removed or taken down; listed >= 90 days)
  *   problems: [{ id, problems }]  (never the uid)
  */
-export function authorStates(profiles = [], { now = new Date(), keepDays = KEEP_WITHDRAWN_AUTHORS_DAYS } = {}) {
+export function authorStates(profiles = [], { now = new Date(), keepDays = KEEP_WITHDRAWN_AUTHORS_DAYS, authorIds = new Map() } = {}) {
   const byUid = new Map();
   const problems = [];
   const withdrawnAuthors = new Map();
-  const cutoff = now.getTime() - keepDays * 86400000;
+  const nowMs = now.getTime();
+  const at = (v) => clampMs(v, nowMs);
+  const cutoff = nowMs - keepDays * 86400000;
   const idCount = new Map();
   for (const p of profiles) if (typeof p.authorId === 'string') idCount.set(p.authorId, (idCount.get(p.authorId) ?? 0) + 1);
 
@@ -127,20 +138,24 @@ export function authorStates(profiles = [], { now = new Date(), keepDays = KEEP_
     }
     const s = { authorId: id, pieces: 'publish', snapshot: null, live: null, stamp: 0, gone: false };
     const why = [];
-    if (idCount.get(id) > 1) why.push('authorId: used by more than one profile');
+    const claim = authorIds.get(id);
+    // A claimed id belongs to the claiming profile only; another profile with it gets no line.
+    const trusted = claim === undefined || claim === p.uid;
+    if (!trusted) why.push('authorId: claimed by another profile');
+    else if (claim === undefined && idCount.get(id) > 1) why.push('authorId: used by more than one profile');
 
-    if (isMap(p.live)) {
+    if (trusted && isMap(p.live)) {
       const lp = validateProfile(p.live);
       if (lp.length) why.push(...lp.map((x) => `live.${x}`));
       else {
         s.live = p.live;
-        s.stamp = toMs(p.approved?.at);
+        s.stamp = at(p.approved?.at);
         s.snapshot = { id, name: p.live.name.trim() };
         if (!blank(p.live.role)) s.snapshot.role = p.live.role.trim();
         if (!blank(p.live.ministry)) s.snapshot.ministry = p.live.ministry.trim();
       }
     }
-    if (!s.snapshot && !blank(p.name)) {
+    if (trusted && !s.snapshot && !blank(p.name)) {
       // Legacy flat line, until the writer's first approval deletes it.
       s.snapshot = { id, name: p.name.trim() };
       if (!blank(p.role)) s.snapshot.role = p.role.trim();
@@ -150,17 +165,17 @@ export function authorStates(profiles = [], { now = new Date(), keepDays = KEEP_
     if (isMap(p.removal)) {
       // A missing or unknown choice means withdraw.
       s.pieces = p.removal.pieces === 'anon' ? 'anon' : 'withdraw';
-      s.stamp = toMs(p.removal.at);
+      s.stamp = at(p.removal.at);
       s.gone = true;
       const pending = p.removal.done === undefined || p.removal.done === null;
-      if (pending || Math.max(toMs(p.removal.at), toMs(p.removal.done)) >= cutoff) withdrawnAuthors.set(id, s.stamp);
+      if (trusted && (pending || Math.max(at(p.removal.at), at(p.removal.done)) >= cutoff)) withdrawnAuthors.set(id, s.stamp);
     } else if (isMap(p.takedown)) {
       s.pieces = p.takedown.pieces === 'keep' ? 'keep' : 'withdraw';
-      s.stamp = toMs(p.takedown.at);
+      s.stamp = at(p.takedown.at);
       s.gone = true;
-      withdrawnAuthors.set(id, s.stamp); // for as long as the take-down stands
+      if (trusted) withdrawnAuthors.set(id, s.stamp); // for as long as the take-down stands
     }
-    if (why.length && !s.gone) problems.push({ id, problems: why });
+    if (why.length && (!s.gone || !trusted)) problems.push({ id, problems: why });
     if (why.length) s.live = null; // no authors.json entry
     byUid.set(p.uid, s);
   }
@@ -188,7 +203,7 @@ function authorEntry(s, lang, langs) {
  * payload is { ...head, generated, ...tail }. No signing, no clock beyond
  * `now` for the publish window and the withdrawal windows.
  */
-export function buildPayloads(pieces, { now = new Date(), withdrawn = [], aheadDays = 2, profiles = [] } = {}) {
+export function buildPayloads(pieces, { now = new Date(), withdrawn = [], aheadDays = 2, profiles = [], authorIds = new Map() } = {}) {
   const today = now.toISOString().slice(0, 10);
   const last = addDays(today, aheadDays);
   const keepFrom = addDays(today, -KEEP_WITHDRAWN_DAYS);
@@ -196,7 +211,7 @@ export function buildPayloads(pieces, { now = new Date(), withdrawn = [], aheadD
   const byLangMonth = new Map();
   const gone = withdrawn.map(normWithdrawn);
   const goneIds = new Set(gone.map((w) => w.id));
-  const authors = authorStates(profiles, { now });
+  const authors = authorStates(profiles, { now, authorIds });
   const published = new Map(); // uid -> Map<lang, earliest stamp>
 
   for (const raw of pieces) {
@@ -212,7 +227,10 @@ export function buildPayloads(pieces, { now = new Date(), withdrawn = [], aheadD
       }
       continue;
     }
-    if (s?.pieces === 'anon') p = { ...raw, author: { id: 'anon', name: ANON_NAME[raw.lang] } };
+    // A writer with no reviewed line (no live page, no legacy line, or an untrusted id) shows
+    // as anonymous: the stored line may come from an unreviewed draft. Their name appears
+    // once an editor approves their page.
+    if (s?.pieces === 'anon' || (s && !s.snapshot)) p = { ...raw, author: { id: 'anon', name: ANON_NAME[raw.lang] } };
     else if (s?.snapshot) p = { ...raw, author: s.snapshot };
     if (s) stamp = Math.max(stamp, s.stamp);
 
@@ -306,13 +324,14 @@ function readPrevious(text, keyId, publicKeyPem) {
  * previous: Map<path, file text> of the deployed files (optional).
  * profiles: profiles/{uid} documents with their uid (ADR 0051). Each piece's
  * author line is rebuilt from its writer's live profile ({id, name, role?,
- * ministry?}), or from the legacy flat line until the first approval. A
+ * ministry?}), or from the legacy flat line until the first approval; a writer with
+ * neither (or whose authorId another profile claimed) shows as anonymous. A
  * writer's removal or take-down withdraws their pieces or makes them
  * anonymous; those months get a newer `generated`. authors.json lists the
  * writers with a valid live profile and a published piece in that language.
  */
-export function buildFiles(pieces, { now = new Date(), keyId, privateKeyPem, withdrawn = [], aheadDays = 2, previous = new Map(), profiles = [] }) {
-  const { payloads, skipped, authorProblems } = buildPayloads(pieces, { now, withdrawn, aheadDays, profiles });
+export function buildFiles(pieces, { now = new Date(), keyId, privateKeyPem, withdrawn = [], aheadDays = 2, previous = new Map(), profiles = [], authorIds = new Map() }) {
+  const { payloads, skipped, authorProblems } = buildPayloads(pieces, { now, withdrawn, aheadDays, profiles, authorIds });
   const publicKeyPem = previous.size ? createPublicKey(privateKeyPem).export({ type: 'spki', format: 'pem' }) : null;
   const files = new Map();
   const generatedOf = new Map();

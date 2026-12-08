@@ -3,7 +3,7 @@
 // Firebase; app.js does the writing. Runs in browsers and Node 20+.
 import {
   LANGS, TITLES, COUNTRIES, BIO_MAX, PROFILE_FIELDS, PROFILE_POLICY, BOOKS,
-  PLAIN, bioProblems, validateProfile, verseProblem,
+  PLAIN, bioProblems, validateProfile, verseProblem, ANON_NAME,
 } from './format.js';
 
 export const LANG_NAMES = { en: 'English', ta: 'தமிழ் Tamil', es: 'Español', 'pt-BR': 'Português', fr: 'Français', ru: 'Русский', 'zh-Hans': '简体中文', de: 'Deutsch', te: 'తెలుగు Telugu', ml: 'മലയാളം Malayalam' };
@@ -180,18 +180,28 @@ export function takedownValue(uid, reason, pieces, at) {
 }
 
 /**
- * The author line a piece stores on save: {id, name, role?, ministry?} (ADR 0051, no place).
- * From the live page, else the legacy flat line, else the draft's name until the first approval.
+ * The reviewed author line: {id, name, role?, ministry?} (ADR 0051, no place), from the
+ * live page, else the legacy flat line. Never the draft: it has not been reviewed.
  */
 export function snapshotFor(profile) {
   if (!isMap(profile) || typeof profile.authorId !== 'string') return null;
-  const src = isMap(profile.live) ? profile.live : opt(profile.name) ? profile : isMap(profile.draft) ? profile.draft : null;
+  const src = isMap(profile.live) ? profile.live : opt(profile.name) ? profile : null;
   const name = opt(src?.name);
   if (!name) return null;
   const s = { id: profile.authorId, name };
   if (opt(src.role)) s.role = opt(src.role);
   if (opt(src.ministry)) s.ministry = opt(src.ministry);
   return s;
+}
+
+/**
+ * The author line a piece stores on save: the reviewed line, or until the writer's page is
+ * first approved the anonymous line in the piece's language (the publisher does the same).
+ * null when the writer has no profile yet.
+ */
+export function pieceAuthor(profile, lang) {
+  if (!isMap(profile) || typeof profile.authorId !== 'string') return null;
+  return snapshotFor(profile) ?? { id: 'anon', name: ANON_NAME[lang] ?? ANON_NAME.en };
 }
 
 /** The languages that get a bio tab: those with a bio, the writer's piece languages, the editor languages; else English. */

@@ -8,7 +8,7 @@ import {
 import {
   LANG_NAMES, TITLE_LABELS, TITLE_SHORT, COLOUR_NAMES, fieldLabel, bookName, verseLabel, verseRef, normaliseDraft, startingDraft,
   needsConsent, profileDiff, changedBioLangs, diffWords, profileStatus, approvalBlock, approvalUpdate, changesUpdate,
-  removalValue, takedownValue, snapshotFor, bioLangs, monogram, counter, bioCounter, kindHints, bioHints, autoChecks, countryOptions,
+  removalValue, takedownValue, snapshotFor, pieceAuthor, bioLangs, monogram, counter, bioCounter, kindHints, bioHints, autoChecks, countryOptions,
 } from './about.js';
 
 const main = document.getElementById('main');
@@ -158,7 +158,12 @@ function consentScreen() {
     try {
       const b = fb.writeBatch(db);
       if (profile) b.update(profileRef(), { consent });
-      else b.set(profileRef(), { authorId: randomId(), consent, review: { state: 'none', notes: [], at: now() } });
+      else {
+        // The author id is claimed in the same batch (authorIds/{id}), so no one else can take it.
+        const authorId = randomId();
+        b.set(profileRef(), { authorId, consent, review: { state: 'none', notes: [], at: now() } });
+        b.set(ref(`authorIds/${authorId}`), { uid: user.uid });
+      }
       auditIn(b, user.uid, 'consent', ['consent']);
       await b.commit();
       viewProfile();
@@ -390,7 +395,7 @@ async function aboutForm() {
   show(chips,
     h('h1', {}, 'About me'),
     h('p', { class: 'lead' }, 'Pieces tell the Word. This page only says who is carrying it.'),
-    !profile.live && !waiting ? h('p', { class: 'muted' }, 'Nothing is public until a language editor approves your page. Your pieces can be written and sent meanwhile.') : null,
+    !profile.live && !waiting ? h('p', { class: 'muted' }, `Nothing is public until a language editor approves your page. Your pieces can be written and sent meanwhile${snapshotFor(profile) ? '.' : '; until then they are signed ‘A Manna writer’.'}`) : null,
     st.kind === 'changes' && notes.length ? h('div', { class: 'card notes' }, h('h2', {}, 'Notes from a reviewer'),
       ...notes.map((n) => h('p', {}, h('b', {}, `${fieldLabel(n.field)}: `), n.text))) : null,
     st.kind === 'live' && notes.length ? h('p', { class: 'muted' }, `A note from the editor: ${notes.map((n) => n.text).join(' ')}`) : null,
@@ -508,7 +513,7 @@ function editPiece(id, existing) {
   const problems = h('div', { class: 'problems' });
   const preview = h('div', { class: 'card preview' });
 
-  const read = () => ({ ...p, lang: f.lang.value, cadence: f.cadence.value, date: f.date.value, series: f.series.value.trim(), title: f.title.value.trim(), verse: f.verse.value.trim().toUpperCase(), passage: f.passage.value.trim().toUpperCase(), reflection: f.reflection.value.trim(), prayer: f.prayer.value.trim(), thought: f.thought.value.trim(), care: f.care.checked, author: snapshotFor(profile) ?? { id: profile?.authorId ?? 'pending0', name: '' } });
+  const read = () => ({ ...p, lang: f.lang.value, cadence: f.cadence.value, date: f.date.value, series: f.series.value.trim(), title: f.title.value.trim(), verse: f.verse.value.trim().toUpperCase(), passage: f.passage.value.trim().toUpperCase(), reflection: f.reflection.value.trim(), prayer: f.prayer.value.trim(), thought: f.thought.value.trim(), care: f.care.checked, author: pieceAuthor(profile, f.lang.value) ?? { id: 'pending0', name: '' } });
   const refresh = () => {
     const d = read(); const m = measureFor(d.lang); const unit = m.unit === 'chars' ? 'characters' : 'words';
     for (const k of ['reflection', 'prayer']) {
@@ -520,7 +525,7 @@ function editPiece(id, existing) {
     problems.replaceChildren(...list.map((x) => h('div', {}, '• ', x)));
     preview.replaceChildren(h('p', { class: 'muted' }, `Preview · about ${minutes(d)} min`), h('h2', {}, d.title), h('p', { class: 'thought' }, d.thought),
       h('p', { class: 'verse' }, `${d.verse}: readers see this verse from their own Bible`),
-      ...d.reflection.split(/\n\s*\n/).map((para) => h('p', {}, para)), h('div', { class: 'prayer' }, d.prayer), h('p', { class: 'muted' }, snapshotFor(profile)?.name ?? ''));
+      ...d.reflection.split(/\n\s*\n/).map((para) => h('p', {}, para)), h('div', { class: 'prayer' }, d.prayer), h('p', { class: 'muted' }, d.author.name));
     return list;
   };
   for (const el of Object.values(f)) el.addEventListener('input', refresh);
@@ -530,8 +535,9 @@ function editPiece(id, existing) {
     if (status === 'submitted' && refresh().length) return;
     const was = existing?.status ?? 'new';
     const rev = existing ? (existing.status === 'approved' ? existing.rev + 1 : existing.rev) : 1;
-    // The author line is {id, name, role?, ministry?} (ADR 0051); the publisher rebuilds it from the live page.
-    const data = { authorUid: user.uid, author: snapshotFor(profile),
+    // The author line is {id, name, role?, ministry?} (ADR 0051); the publisher rebuilds it from the
+    // live page, and shows 'A Manna writer' until the page is first approved.
+    const data = { authorUid: user.uid, author: pieceAuthor(profile, d.lang),
       lang: d.lang, cadence: d.cadence, date: d.date, title: d.title, verse: d.verse, passage: d.passage, reflection: d.reflection, prayer: d.prayer, thought: d.thought,
       series: d.series, care: d.care, status, rev, approvals: { editor: null, doctrine: null }, notes: existing?.notes ?? '', updatedAt: now() };
     try {
@@ -548,8 +554,8 @@ function editPiece(id, existing) {
   show(h('div', { class: 'card' },
     h('h1', {}, id ? 'Edit piece' : 'New piece'),
     existing?.status === 'approved' ? h('p', { class: 'problems' }, 'This piece is approved. Saving a change sends it back for review.') : null,
-    !snapshotFor(profile) ? h('p', { class: 'problems' }, 'First open "About me" and add the name you would like to be known by. Your pieces carry it.') : null,
-    snapshotFor(profile) && !profile.live ? h('p', { class: 'muted' }, 'Your About me page is not live yet. You can write and send pieces now; your page goes live after a language editor approves it.') : null,
+    !pieceAuthor(profile, 'en') ? h('p', { class: 'problems' }, 'First open "About me" and set up your page. Your pieces carry your name once a language editor approves it.') : null,
+    pieceAuthor(profile, 'en') && !snapshotFor(profile) ? h('p', { class: 'muted' }, 'Your About me page is not live yet. You can write and send pieces now. Until a language editor approves your page, your published pieces are signed ‘A Manna writer’; your name appears once it is approved.') : null,
     h('div', { class: 'row' }, h('div', {}, h('label', {}, 'Language'), f.lang), h('div', {}, h('label', {}, 'How often'), f.cadence), h('div', {}, h('label', {}, 'Release date'), f.date),
       h('button', { class: 'link', onclick: async () => { f.date.value = await nextFreeDate(f.lang.value, f.cadence.value); refresh(); } }, 'Next free date')),
     h('label', {}, 'Series'), f.series, h('label', {}, 'Title (2–8 words)'), f.title,
@@ -559,7 +565,7 @@ function editPiece(id, existing) {
     h('label', {}, "Today's Thought (one line)"), f.thought, counters.thought,
     h('label', {}, f.care, ' Care topic (grief, abuse, despair): a second editor reads it and the app adds a "talk to someone you trust" line'),
     problems,
-    h('div', { class: 'row' }, h('button', { class: 'secondary', disabled: !snapshotFor(profile), onclick: () => save('draft') }, 'Save draft'), h('button', { class: 'primary', disabled: !snapshotFor(profile), onclick: () => save('submitted') }, 'Send for review')),
+    h('div', { class: 'row' }, h('button', { class: 'secondary', disabled: !pieceAuthor(profile, 'en'), onclick: () => save('draft') }, 'Save draft'), h('button', { class: 'primary', disabled: !pieceAuthor(profile, 'en'), onclick: () => save('submitted') }, 'Send for review')),
     h('p', { class: 'muted' }, 'Quote Scripture only from the KJV or Tamil O.V., or give the reference. No links, phone numbers or emails.')),
   preview);
   refresh();

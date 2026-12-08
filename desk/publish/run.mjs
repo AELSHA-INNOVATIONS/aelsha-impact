@@ -8,7 +8,7 @@
 // release, so withdrawn and deleted pieces leave with no public history.
 // After the site is written it finishes writer removals in Firestore (ADR
 // 0051): the writer's pieces become withdrawn or anonymous, and the profile
-// keeps only authorId and removal (with done); an audit record is added.
+// keeps only authorId and the removal marker (with done); an audit record is added.
 //
 //   node publish/run.mjs [outDir]          (default outDir: ./site)
 //
@@ -27,7 +27,7 @@ import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createPrivateKey } from 'node:crypto';
-import { buildFiles, buildPayloads, toMs, KEEP_WITHDRAWN_DAYS } from './build.mjs';
+import { buildFiles, buildPayloads, toMs, clampMs, KEEP_WITHDRAWN_DAYS } from './build.mjs';
 import { ANON_NAME, AUTHOR_ID } from '../web/js/format.js';
 
 const FIRESTORE = 'https://firestore.googleapis.com/v1';
@@ -96,7 +96,7 @@ export function encodeValue(v) {
   return { mapValue: { fields: Object.fromEntries(Object.entries(v).map(([k, x]) => [k, encodeValue(x)])) } };
 }
 
-/** One collection; with `field`, only documents where field == value. */
+/** One collection; with `field`, only documents where field == value. Each row has docId and the document's updateTime. */
 async function runQuery(fetchFn, project, token, collection, field, value) {
   const url = `${FIRESTORE}/projects/${project}/databases/(default)/documents:runQuery`;
   const body = { structuredQuery: { from: [{ collectionId: collection }] } };
@@ -111,6 +111,7 @@ async function runQuery(fetchFn, project, token, collection, field, value) {
   return rows.filter((r) => r.document).map((r) => ({
     docId: r.document.name.split('/').pop(),
     ...decodeFields(r.document.fields ?? {}),
+    updateTime: r.document.updateTime,
   }));
 }
 
@@ -123,6 +124,9 @@ export async function readDesk({ fetchFn, project, token, now }) {
   const withdrawnDocs = await runQuery(fetchFn, project, token, 'pieces', 'status', 'withdrawn');
   const deletes = await runQuery(fetchFn, project, token, 'audit', 'to', 'deleted');
   const profiles = (await runQuery(fetchFn, project, token, 'profiles')).map(({ docId, ...d }) => ({ ...d, uid: docId }));
+  // authorIds/{id} {uid}: who claimed each author id (ADR 0051); only that profile is trusted.
+  const authorIds = new Map((await runQuery(fetchFn, project, token, 'authorIds'))
+    .filter((c) => AUTHOR_ID.test(c.docId) && typeof c.uid === 'string').map((c) => [c.docId, c.uid]));
 
   const cutoffMs = now.getTime() - KEEP_WITHDRAWN_DAYS * 86400000;
   const cutoffDate = new Date(cutoffMs).toISOString().slice(0, 10);
@@ -152,19 +156,24 @@ export async function readDesk({ fetchFn, project, token, now }) {
     if (typeof a.date === 'string' && a.date < cutoffDate) continue;
     for (const lang of typeof a.lang === 'string' ? [a.lang] : langs) add(lang, a.pieceId, toMs(a.at), a.date);
   }
-  return { pieces, profiles, withdrawn: [...withdrawn.values()].sort((x, y) => x.id.localeCompare(y.id)) };
+  return { pieces, profiles, authorIds, withdrawn: [...withdrawn.values()].sort((x, y) => x.id.localeCompare(y.id)) };
 }
 
-// Profile fields a finished removal deletes (ADR 0051): only authorId and removal stay,
-// with the audit records. The legacy flat line goes too.
-export const ERASED_PROFILE_FIELDS = ['draft', 'live', 'consent', 'review', 'approved', 'name', 'role', 'ministry', 'place'];
+// Profile fields a finished removal deletes (ADR 0051): everything but authorId and the
+// removal marker {at, pieces, by, done}, which the publisher still needs (pieces: anon or
+// withdraw for pieces met later; at: a stable `generated`; done: the 90-day withdrawnAuthors
+// window). The audit records stay. The legacy flat line goes too.
+export const ERASED_PROFILE_FIELDS = ['draft', 'live', 'consent', 'review', 'approved', 'takedown', 'name', 'role', 'ministry', 'place'];
 
 const sameAuthor = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
 
 /**
  * The Firestore writes that finish writer removals (ADR 0051, steps 2 and 5).
  * pieces: the approved pieces read this run (with docId and authorUid).
- * Pure; returns { writes, done: [{ authorId, withdrawn, anon }] }.
+ * Each writer's writes form one group, committed together: the profile erasure comes
+ * first with the profile's updateTime from the same read as its precondition, so a
+ * removal cancelled after the read wins and none of that writer's writes land.
+ * Pure; returns { writes, done: [{ authorId, withdrawn, anon, writes }] }.
  */
 export function removalWrites({ project, pieces, profiles, now }) {
   const root = `projects/${project}/databases/(default)/documents`;
@@ -175,7 +184,18 @@ export function removalWrites({ project, pieces, profiles, now }) {
     const r = p.removal;
     if (r === null || typeof r !== 'object' || Array.isArray(r) || typeof p.uid !== 'string' || !AUTHOR_ID.test(p.authorId ?? '')) continue;
     const choice = r.pieces === 'anon' ? 'anon' : 'withdraw'; // a missing or unknown choice means withdraw
-    const at = toMs(r.at) || nowMs;
+    const at = clampMs(r.at, nowMs) || nowMs; // writer-set: never in the future
+    const group = [];
+    const pending = r.done === undefined || r.done === null;
+    if (pending) {
+      const erased = ERASED_PROFILE_FIELDS.filter((f) => f in p);
+      group.push({ update: { name: `${root}/profiles/${p.uid}`, fields: encodeValue({ removal: { done: nowMs } }).mapValue.fields },
+        updateMask: { fieldPaths: [...ERASED_PROFILE_FIELDS, 'removal.done'] },
+        currentDocument: typeof p.updateTime === 'string' ? { updateTime: p.updateTime } : { exists: true } });
+      group.push({ update: { name: `${root}/profiles/${p.uid}/audit/publisher-removal-${nowMs}`,
+        fields: encodeValue({ at: nowMs, by: 'publisher', action: 'removal-done', fields: erased }).mapValue.fields },
+      currentDocument: { exists: false } });
+    }
     let withdrawn = 0;
     let anon = 0;
     for (const piece of pieces) {
@@ -183,29 +203,26 @@ export function removalWrites({ project, pieces, profiles, now }) {
       const author = { id: 'anon', name: ANON_NAME[piece.lang] ?? ANON_NAME.en };
       const name = `${root}/pieces/${piece.docId}`;
       if (choice === 'withdraw') {
-        writes.push({ update: { name, fields: encodeValue({ status: 'withdrawn', updatedAt: at, author }).mapValue.fields },
+        group.push({ update: { name, fields: encodeValue({ status: 'withdrawn', updatedAt: at, author }).mapValue.fields },
           updateMask: { fieldPaths: ['status', 'updatedAt', 'author'] }, currentDocument: { exists: true } });
         withdrawn++;
       } else if (!sameAuthor(piece.author, author)) {
-        writes.push({ update: { name, fields: encodeValue({ author }).mapValue.fields },
+        group.push({ update: { name, fields: encodeValue({ author }).mapValue.fields },
           updateMask: { fieldPaths: ['author'] }, currentDocument: { exists: true } });
         anon++;
       }
     }
-    if (r.done === undefined || r.done === null) {
-      const erased = ERASED_PROFILE_FIELDS.filter((f) => f in p);
-      writes.push({ update: { name: `${root}/profiles/${p.uid}`, fields: encodeValue({ removal: { done: nowMs } }).mapValue.fields },
-        updateMask: { fieldPaths: [...ERASED_PROFILE_FIELDS, 'removal.done'] }, currentDocument: { exists: true } });
-      writes.push({ update: { name: `${root}/profiles/${p.uid}/audit/publisher-removal-${nowMs}`,
-        fields: encodeValue({ at: nowMs, by: 'publisher', action: 'removal-done', fields: erased }).mapValue.fields },
-      currentDocument: { exists: false } });
-    }
-    if (withdrawn || anon || r.done === undefined || r.done === null) done.push({ authorId: p.authorId, withdrawn, anon });
+    writes.push(...group);
+    if (withdrawn || anon || pending) done.push({ authorId: p.authorId, withdrawn, anon, writes: group });
   }
   return { writes, done };
 }
 
-/** Commits writes in batches (Firestore allows 500 per commit). */
+/**
+ * Commits one writer's writes atomically, in batches (Firestore allows 500 per commit;
+ * the first batch holds the profile erasure and its precondition). Returns false when a
+ * precondition no longer holds (the profile changed after the read); throws on other errors.
+ */
 async function commit({ fetchFn, project, token, writes }) {
   const url = `${FIRESTORE}/projects/${project}/databases/(default)/documents:commit`;
   for (let i = 0; i < writes.length; i += 400) {
@@ -214,8 +231,13 @@ async function commit({ fetchFn, project, token, writes }) {
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ writes: writes.slice(i, i + 400) }),
     });
-    if (!res.ok) throw new Error(`Firestore commit failed: HTTP ${res.status} (the site was built; removals finish next run)`);
+    if (res.ok) continue;
+    let status = '';
+    try { status = (await res.json())?.error?.status ?? ''; } catch { /* no body */ }
+    if (i === 0 && (status === 'FAILED_PRECONDITION' || status === 'ABORTED')) return false;
+    throw new Error(`Firestore commit failed: HTTP ${res.status} (the site was built; removals finish next run)`);
   }
+  return true;
 }
 
 /** The deployed files, by path; a missing or unreadable file is just left out. */
@@ -256,12 +278,12 @@ export async function run({ env, fetchFn = fetch, outDir, now = new Date(), log 
   const keyId = env.MANNA_KEY_ID || 'k1';
   const site = checkSiteId(env.MANNA_FILES_SITE);
 
-  const { pieces, withdrawn, profiles } = await readDesk({ fetchFn, project, token, now });
-  const paths = [...buildPayloads(pieces, { now, withdrawn, profiles }).payloads.keys()];
+  const { pieces, withdrawn, profiles, authorIds } = await readDesk({ fetchFn, project, token, now });
+  const paths = [...buildPayloads(pieces, { now, withdrawn, profiles, authorIds }).payloads.keys()];
   const previous = await readDeployed({ fetchFn, baseUrl: env.MANNA_FILES_BASE_URL, paths, log });
   let built;
   try {
-    built = buildFiles(pieces, { now, keyId, privateKeyPem: pem, withdrawn, previous, profiles });
+    built = buildFiles(pieces, { now, keyId, privateKeyPem: pem, withdrawn, previous, profiles, authorIds });
   } catch (e) {
     if (e.code === 'MANNA_TOO_BIG') throw e; // names the language and month, no key material
     throw new Error('Signing failed (check MANNA_SIGNING_KEY)');
@@ -287,10 +309,18 @@ export async function run({ env, fetchFn = fetch, outDir, now = new Date(), log 
 
   // Finish removals only after the site is written; a failed run leaves Firestore as it was
   // or half done, and the next run completes it (every step is idempotent).
-  const { writes, done } = removalWrites({ project, pieces, profiles, now });
-  if (writes.length) await commit({ fetchFn, project, token, writes });
-  for (const d of done) log(`removal of ${d.authorId}: ${d.withdrawn} pieces withdrawn, ${d.anon} made anonymous`);
-  return { files: files.size, pieces: pieces.length, withdrawn: withdrawn.length, skipped: skipped.length, removals: done.length };
+  // Each writer's removal commits on its own, guarded by the profile's updateTime.
+  const { done } = removalWrites({ project, pieces, profiles, now });
+  let removals = 0;
+  for (const d of done) {
+    if (d.writes.length && !(await commit({ fetchFn, project, token, writes: d.writes }))) {
+      log(`removal of ${d.authorId}: the profile changed after it was read (e.g. cancelled); nothing written, next run decides`);
+      continue;
+    }
+    removals++;
+    log(`removal of ${d.authorId}: ${d.withdrawn} pieces withdrawn, ${d.anon} made anonymous`);
+  }
+  return { files: files.size, pieces: pieces.length, withdrawn: withdrawn.length, skipped: skipped.length, removals };
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
