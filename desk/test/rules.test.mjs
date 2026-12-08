@@ -3,7 +3,8 @@
 import { test, before, after, beforeEach } from 'node:test';
 import { readFileSync } from 'node:fs';
 import { initializeTestEnvironment, assertSucceeds, assertFails } from '@firebase/rules-unit-testing';
-import { doc, setDoc, updateDoc, deleteDoc, getDoc, writeBatch, deleteField } from 'firebase/firestore';
+import { doc, setDoc, updateDoc, deleteDoc, getDoc, writeBatch, deleteField, collection } from 'firebase/firestore';
+import { approvalUpdate, changesUpdate, removalValue, takedownValue, normaliseDraft } from '../web/js/about.js';
 
 if (!process.env.FIRESTORE_EMULATOR_HOST) {
   test('rules tests need the Firestore emulator (skipped here)', { skip: true }, () => {});
@@ -319,6 +320,58 @@ test('profile audit records are create-only, by the signed-in person', async () 
   await assertFails(deleteDoc(doc(as('admin'), 'profiles/writer/audit/a1')));
   await assertSucceeds(getDoc(doc(as('writer'), 'profiles/writer/audit/a1')));
   await assertFails(getDoc(doc(as('writer2'), 'profiles/writer/audit/a1')));
+});
+
+// The Desk writes each profile decision together with an audit record, in one batch,
+// using the shapes from web/js/about.js. These are the exact writes app.js makes.
+function deskWrite(db, uid, data, by, action, fields = []) {
+  const b = writeBatch(db);
+  b.update(doc(db, `profiles/${uid}`), data);
+  b.set(doc(collection(db, `profiles/${uid}/audit`)), { at: 1, by, action, fields });
+  return b.commit();
+}
+
+test('the Desk flow: consent, send, ask for changes, send again, approve, remove, cancel, take down', async () => {
+  const w = as('writer');
+  const first = writeBatch(w);
+  first.set(doc(w, 'profiles/writer'), { authorId: 'k3j9x2ab', consent: CONSENT, review: NONE });
+  first.set(doc(collection(w, 'profiles/writer/audit')), { at: 1, by: 'writer', action: 'consent', fields: ['consent'] });
+  await assertSucceeds(first.commit());
+  const draft = normaliseDraft({ ...DRAFT, role: ' ', bios: { en: 'I came to faith at nineteen.\n\nNow I teach.' } });
+  await assertSucceeds(updateDoc(doc(w, 'profiles/writer'), { draft })); // Save draft
+  await assertSucceeds(deskWrite(w, 'writer', { draft, review: { state: 'waiting', notes: [], at: 2 } }, 'writer', 'submit', ['name']));
+  await assertSucceeds(deskWrite(w, 'writer', { review: { state: 'none', notes: [], at: 2 } }, 'writer', 'withdraw-request'));
+  await assertSucceeds(deskWrite(w, 'writer', { draft, review: { state: 'waiting', notes: [], at: 2 } }, 'writer', 'submit'));
+  const ed = as('enEditor');
+  await assertSucceeds(deskWrite(ed, 'writer', changesUpdate([{ field: 'bios.en', text: 'Could this say more?' }], 3), 'enEditor', 'changes', ['bios.en']));
+  await assertSucceeds(deskWrite(w, 'writer', { draft, review: { state: 'waiting', notes: [], at: 4 } }, 'writer', 'submit'));
+  let p;
+  await seed(async (d) => { p = (await getDoc(doc(d, 'profiles/writer'))).data(); });
+  const u = approvalUpdate(p, 'enEditor', 5, 'Thank you.');
+  const approveData = { ...u.set, ...Object.fromEntries(u.remove.map((k) => [k, deleteField()])) };
+  await assertFails(deskWrite(w, 'writer', approveData, 'writer', 'approve')); // never the writer
+  await assertSucceeds(deskWrite(ed, 'writer', approveData, 'enEditor', 'approve', ['name']));
+  await assertSucceeds(deskWrite(w, 'writer', { removal: removalValue('anon', 6) }, 'writer', 'removal', ['anon']));
+  await assertSucceeds(deskWrite(w, 'writer', { removal: deleteField() }, 'writer', 'cancel-removal'));
+  const admin = as('admin');
+  await assertSucceeds(deskWrite(admin, 'writer', { takedown: takedownValue('admin', 'Asked by the church', 'keep', 7) }, 'admin', 'takedown', ['keep']));
+  await assertSucceeds(deskWrite(admin, 'writer', { takedown: deleteField() }, 'admin', 'lift-takedown'));
+});
+
+test('a writer with a legacy flat line gets consent first, then the approval deletes the line', async () => {
+  await put('profiles/writer', { authorId: 'k3j9x2abcd', name: 'Pr. A', role: 'Pastor', ministry: 'Bethel', place: 'Madurai' });
+  const w = as('writer');
+  await assertSucceeds(deskWrite(w, 'writer', { consent: CONSENT }, 'writer', 'consent', ['consent']));
+  await assertSucceeds(deskWrite(w, 'writer', { draft: DRAFT, review: WAITING }, 'writer', 'submit'));
+  let p;
+  await seed(async (d) => { p = (await getDoc(doc(d, 'profiles/writer'))).data(); });
+  const both = env.authenticatedContext('both2', { email: 'both2@example.org', email_verified: true }).firestore();
+  await put('roles/both2', { email: 'both2@example.org', roles: { author: false, doctrine: [], admin: false, editor: ['en', 'ta'] } });
+  const v = approvalUpdate(p, 'both2', 5);
+  await assertSucceeds(deskWrite(both, 'writer', { ...v.set, ...Object.fromEntries(v.remove.map((k) => [k, deleteField()])) }, 'both2', 'approve'));
+  assert(v.remove.length === 4);
+  await seed(async (d) => { p = (await getDoc(doc(d, 'profiles/writer'))).data(); });
+  assert(!('place' in p) && p.live.name === DRAFT.name);
 });
 
 function assert(ok) { if (!ok) throw new Error('assertion failed'); }
