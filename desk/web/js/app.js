@@ -120,7 +120,7 @@ function buildNav() {
 }
 
 // ---- About me (writer profiles, ADR 0051) ----------------------------------------------
-const CONSENT_TEXT = 'Your name and what you write here will be public in the Aelsha Bible app and on aelsha.in, worldwide. It shows that you are a Christian. Once public, others may save or copy it. Removing it here cannot reach those copies. You can change or remove your page here any time.';
+const CONSENT_TEXT = 'Your name and what you write here will be public in the Aelsha Firstfruit app and on aelsha.in, worldwide. It shows that you are a Christian. Once public, others may save or copy it. Removing it here cannot reach those copies. You can change or remove your page here any time.';
 const FAITH_LINE = 'Shares the faith of the Apostles\' and Nicene Creeds.';
 const NO_CONTACT = 'Writers can\'t be contacted here. If you need someone now, talk to a pastor or an adult you trust.';
 const SAVE_ERROR = 'We could not save. Nothing was lost; try again.';
