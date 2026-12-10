@@ -22,7 +22,8 @@ jobs:
           python3 -m unittest discover -s tests -t .
           node --test tests/*.test.mjs
       - name: Manna Desk format and publisher tests
-        run: node --test desk/test/format.test.mjs desk/test/build.test.mjs
+        working-directory: desk
+        run: npm test   # node --test only; no packages installed
 
   desk-rules:
     runs-on: ubuntu-latest

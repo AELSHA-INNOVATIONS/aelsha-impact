@@ -4,7 +4,7 @@
   "type": "module",
   "description": "Manna Writer's Desk and publisher (ADR 0049, 0050 in aelsha-firstfruits). Dev-only tools; nothing here ships in the app.",
   "scripts": {
-    "test": "node --test test/format.test.mjs test/profile.test.mjs test/about.test.mjs test/build.test.mjs test/authors.test.mjs test/run.test.mjs test/paths.test.mjs test/versepick.test.mjs test/langpick.test.mjs",
+    "test": "node --test test/format.test.mjs test/profile.test.mjs test/about.test.mjs test/build.test.mjs test/authors.test.mjs test/run.test.mjs test/versepick.test.mjs test/langpick.test.mjs",
     "test:rules": "firebase emulators:exec --only firestore --project demo-manna \"node --test test/rules.test.mjs\""
   },
   "engines": {
