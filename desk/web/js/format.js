@@ -433,3 +433,34 @@ export function validateAuthorEntry(e, lang) {
   }
   return p;
 }
+
+// ---- Emphasis (MN-36) -------------------------------------------------------------------------
+// The only markup a piece may carry: a word or phrase between single asterisks, *Restoreth*,
+// inside one paragraph of the reflection. The app shows it in italic (semibold in Tamil, Telugu,
+// Malayalam and Chinese) and aelsha.in in italic; the asterisks never show. A lone asterisk is
+// shown as written, and **double** is read as the same emphasis. Same pattern as the app's
+// MannaText.kt and the site's renderer.
+export const EMPHASIS = /\*\*?([^*\s](?:[^*]*[^*\s])?)\*\*?/g;
+
+/** A paragraph as [{ text, em }] runs, asterisks removed from emphasised runs. */
+export function emphasisParts(para) {
+  const out = [];
+  let at = 0;
+  for (const m of para.matchAll(EMPHASIS)) {
+    if (m.index > at) out.push({ text: para.slice(at, m.index), em: false });
+    out.push({ text: m[1], em: true });
+    at = m.index + m[0].length;
+  }
+  if (at < para.length) out.push({ text: para.slice(at), em: false });
+  return out;
+}
+
+/** Friendly notes for the editor (never a reason to refuse a piece). */
+export function emphasisHints(piece) {
+  const hints = [];
+  const left = (t) => (t ?? '').split(/\n\s*\n/).some((para) => para.replace(EMPHASIS, '').includes('*'));
+  if (left(piece.reflection)) hints.push('Reflection: an asterisk without its pair shows as written. To emphasise a word, put one asterisk on each side, like *Restoreth*, in the same paragraph.');
+  if (/\*\*/.test(piece.reflection ?? '')) hints.push('Reflection: use one asterisk on each side (*word*); there is no bold.');
+  for (const k of ['title', 'prayer', 'thought']) if ((piece[k] ?? '').includes('*')) hints.push(`${k[0].toUpperCase()}${k.slice(1)}: emphasis works only in the reflection; asterisks here show as written.`);
+  return hints;
+}

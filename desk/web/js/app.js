@@ -3,7 +3,7 @@
 import { firebaseConfig, FIREBASE_SDK, PUBLISH_WORKFLOW_URL } from './config.js';
 import { writerLangs, langChoices, langFilters, byLang } from './langpick.js';
 import {
-  LANGS, CADENCES, validate, measureFor, size, minutes, THOUGHT_MAX,
+  LANGS, CADENCES, validate, measureFor, size, minutes, THOUGHT_MAX, emphasisParts, emphasisHints,
   BOOKS, TITLES, NAME_MAX, LINE_MAX, PROFILE_POLICY, parseRef, plainProblems, validateProfile,
 } from './format.js';
 import {
@@ -482,6 +482,11 @@ function randomId() {
   return [...a].map((b) => 'abcdefghijklmnopqrstuvwxyz0123456789'[b % 36]).join('');
 }
 
+// The reflection as the app and aelsha.in show it: paragraphs, *emphasis* without asterisks.
+const NO_ITALIC = ['ta', 'te', 'ml', 'zh-Hans'];
+const paras = (text, lang) => (text ?? '').split(/\n\s*\n/).map((x) => x.trim()).filter(Boolean).map((para) =>
+  h('p', {}, ...emphasisParts(para).map((r) => (r.em ? h(NO_ITALIC.includes(lang) ? 'strong' : 'em', {}, r.text) : r.text))));
+
 // ---- my pieces ------------------------------------------------------------------------
 async function viewMine() {
   const q = fb.query(fb.collection(db, 'pieces'), fb.where('authorUid', '==', user.uid), fb.orderBy('date', 'desc'));
@@ -625,10 +630,10 @@ function editPiece(id, existing) {
     }
     counters.thought.textContent = `${[...d.thought].length} / ${THOUGHT_MAX(d.lang)}`;
     const list = validate(d);
-    problems.replaceChildren(...list.map((x) => h('div', {}, '• ', x)));
+    problems.replaceChildren(...list.map((x) => h('div', {}, '• ', x)), ...emphasisHints(d).map((x) => h('div', { class: 'hint' }, 'Note: ', x)));
     preview.replaceChildren(h('p', { class: 'muted' }, `Preview · about ${minutes(d)} min`), h('h2', {}, d.title), h('p', { class: 'thought' }, d.thought),
       h('p', { class: 'verse' }, `${verseLabel(d.verse)}: readers see this verse from their own Bible`),
-      ...d.reflection.split(/\n\s*\n/).map((para) => h('p', {}, para)),
+      ...paras(d.reflection, d.lang),
       d.more.length ? h('p', { class: 'muted' }, `More verses: ${d.more.map(verseLabel).join(' · ')}`) : null, h('div', { class: 'prayer' }, d.prayer), h('p', { class: 'muted' }, d.author.name));
     return list;
   };
@@ -667,7 +672,9 @@ function editPiece(id, existing) {
     h('div', { class: 'field' }, h('label', { for: 'pc-book' }, 'Wider passage (optional)'), pick.passage.el),
     h('div', { class: 'field' }, h('label', {}, 'More verses (optional, up to 5)'),
       h('p', { class: 'muted small' }, 'Readers can open each one in their own Bible, then come back to your piece.'), pick.more.el),
-    h('label', {}, 'Reflection: a real-life story or insight tied to the verse'), f.reflection, counters.reflection,
+    h('label', {}, 'Reflection: a real-life story or insight tied to the verse'),
+    h('p', { class: 'muted small' }, 'To emphasise a word, put one asterisk on each side: *Restoreth*. Readers see it in italic, without the asterisks. That is the only formatting; a blank line starts a new paragraph.'),
+    f.reflection, counters.reflection,
     h('label', {}, 'Prayer'), f.prayer, counters.prayer,
     h('label', {}, "Today's Thought (one line)"), f.thought, counters.thought,
     h('label', {}, f.care, ' Care topic (grief, abuse, despair): a second editor reads it and the app adds a "talk to someone you trust" line'),
@@ -754,7 +761,7 @@ function reviewCard(id, p) {
   };
   return h('div', { class: 'card' },
     pieceCard(id, p),
-    h('div', { class: 'preview' }, h('p', { class: 'muted' }, `Key verse ${p.verse}${p.passage ? ` · passage ${p.passage}` : ''}${p.series ? ` · series ${p.series}` : ''}`), h('p', { class: 'thought' }, p.thought), ...p.reflection.split(/\n\s*\n/).map((x) => h('p', {}, x)), h('div', { class: 'prayer' }, p.prayer)),
+    h('div', { class: 'preview' }, h('p', { class: 'muted' }, `Key verse ${p.verse}${p.passage ? ` · passage ${p.passage}` : ''}${p.series ? ` · series ${p.series}` : ''}`), h('p', { class: 'thought' }, p.thought), ...paras(p.reflection, p.lang), h('div', { class: 'prayer' }, p.prayer)),
     h('p', { class: 'muted' }, `Language editor: ${p.approvals.editor ? 'approved' : 'waiting'} · Doctrine: ${p.approvals.doctrine ? 'approved' : 'waiting'}${p.care ? ' · CARE TOPIC: read with the care checklist' : ''}`),
     ...checks, notes,
     h('div', { class: 'row' },

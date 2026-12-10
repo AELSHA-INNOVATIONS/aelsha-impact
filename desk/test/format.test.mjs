@@ -102,3 +102,14 @@ test('series is optional plain text of at most 60 characters', () => {
   assert.match(validate(good({ series: 'a\nb' })).join(), /series: one line only/);
   assert.match(validate(good({ series: 42 })).join(), /series: plain text/);
 });
+
+test('emphasis: *word* pairs inside a paragraph, asterisks dropped; same rule as the app (MN-36)', async () => {
+  const { emphasisParts, emphasisHints } = await import('../web/js/format.js');
+  assert.deepEqual(emphasisParts('soul." *Restoreth* means'), [{ text: 'soul." ', em: false }, { text: 'Restoreth', em: true }, { text: ' means', em: false }]);
+  assert.deepEqual(emphasisParts('**All** of you'), [{ text: 'All', em: true }, { text: ' of you', em: false }]);
+  assert.deepEqual(emphasisParts('5 * 3'), [{ text: '5 * 3', em: false }]);
+  assert.deepEqual(emphasisHints({ reflection: '*Only begotten* and *whosoever*' }), []);
+  assert.equal(emphasisHints({ reflection: 'Open *across\n\nparagraphs*' }).length, 1);
+  assert.equal(emphasisHints({ reflection: '**bold**' }).length, 1);
+  assert.equal(emphasisHints({ reflection: 'ok', prayer: 'Lord *hear*' }).length, 1);
+});
