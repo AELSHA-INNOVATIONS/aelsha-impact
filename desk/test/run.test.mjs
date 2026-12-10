@@ -132,9 +132,10 @@ test('no private field leaves the Desk', async () => {
 
 test('site layout: blank index.html and the files-site firebase.json', async () => {
   const { outDir, result } = await publish();
-  assert.equal(result.files, 4);
+  assert.equal(result.files, 12);
   const files = (await walk(outDir)).map((f) => f.slice(outDir.length + 1)).sort();
-  assert.deepEqual(files, ['firebase.json', 'public/index.html', 'public/manna/en/2027-01.json', 'public/manna/en/index.json', 'public/manna/ta/2027-01.json', 'public/manna/ta/index.json']);
+  const indexes = ['de', 'en', 'es', 'fr', 'ml', 'pt-BR', 'ru', 'ta', 'te', 'zh-Hans'].map((l) => `public/manna/${l}/index.json`);
+  assert.deepEqual(files, ['firebase.json', 'public/index.html', 'public/manna/en/2027-01.json', 'public/manna/ta/2027-01.json', ...indexes].sort());
   assert.ok(!(await readFile(join(outDir, 'public/index.html'), 'utf8')).includes('<body>'));
   const cfg = JSON.parse(await readFile(join(outDir, 'firebase.json'), 'utf8'));
   assert.deepEqual(cfg, filesSiteConfig('leafline-files'));
@@ -160,7 +161,7 @@ test('the key is never printed, even when it is wrong', async () => {
     Object.assign(console, orig);
   }
   const text = seen.join('\n');
-  assert.ok(text.includes('built 4 files'));
+  assert.ok(text.includes('built 12 files'));
   for (let i = 0; i + 24 <= keyBody.length; i += 24) assert.ok(!text.includes(keyBody.slice(i, i + 24)), 'key material printed');
   assert.ok(!text.includes('tok123'));
 });
@@ -183,7 +184,7 @@ test('two runs over the same pieces give identical payloads; with the deployed f
   const one = await publish();
   const two = await publish({}, { now: new Date(NOW.getTime() + 12 * 3600000) });
   const files = (await walk(join(one.outDir, 'public/manna'))).map((f) => f.slice(one.outDir.length + 1));
-  assert.equal(files.length, 4);
+  assert.equal(files.length, 12);
   const deployed = new Map();
   for (const f of files) {
     const a = await readFile(join(one.outDir, f), 'utf8');
@@ -194,9 +195,9 @@ test('two runs over the same pieces give identical payloads; with the deployed f
   const three = await publish({ MANNA_FILES_BASE_URL: SITE }, { deployed });
   for (const [path, text] of deployed) assert.equal(await readFile(join(three.outDir, 'public', path), 'utf8'), text, path);
   const gets = three.calls.filter((c) => c.url.startsWith(SITE));
-  assert.equal(gets.length, 4);
+  assert.equal(gets.length, 12);
   assert.ok(gets.every((c) => !c.init.headers), 'nothing identifying is sent to the files host');
-  assert.ok(three.logs.some((l) => l.startsWith('read 4 deployed files')));
+  assert.ok(three.logs.some((l) => l.startsWith('read 12 deployed files')));
 });
 
 test('a month over 256 KB stops the run and names the language and month', async () => {

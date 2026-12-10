@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
 import { buildFiles, buildPayloads, verifyEnvelope, MAX_BYTES, TooBigError } from '../publish/build.mjs';
+import { LANGS } from '../web/js/format.js';
 
 const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
 const priv = privateKey.export({ type: 'pkcs8', format: 'pem' });
@@ -146,4 +147,13 @@ test('a piece or withdrawal dated in the future never moves generated past now',
   const p = piece('en-2027-01-18-d', '2027-01-18', { updatedAt: Date.parse('2100-01-01T00:00:00Z') });
   const { payloads } = buildPayloads([p], { now, withdrawn: [{ id: 'en-x', lang: 'en', at: 9e15 }] });
   for (const f of payloads.values()) assert.ok(f.stamp <= now.getTime(), `${f.lang} ${f.month} stamp ${f.stamp}`);
+});
+
+test('every language has an index, even before its first piece', () => {
+  const { payloads } = buildPayloads([], { now: new Date('2027-01-20T00:00:00Z') });
+  for (const lang of LANGS) {
+    const f = payloads.get(`manna/${lang}/index.json`);
+    assert.ok(f, lang);
+    assert.deepEqual(f.tail.months, []);
+  }
 });

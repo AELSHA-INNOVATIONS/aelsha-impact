@@ -291,7 +291,9 @@ export function buildPayloads(pieces, { now = new Date(), withdrawn = [], aheadD
     authorsStamp.set(lang, stamp);
   }
 
-  const langs = new Set([...months.keys(), ...pieces.map((p) => p.lang)]);
+  // Every language gets an index, even with no pieces yet, so readers (app and
+  // aelsha.in) can ask for any of the LANGS without a missing file.
+  const langs = new Set([...LANGS, ...months.keys(), ...pieces.map((p) => p.lang)]);
   const withdrawnAuthors = authors.withdrawnAuthors.map((w) => w.id);
   for (const lang of [...langs].sort()) {
     const ms = (months.get(lang) ?? []).sort((a, b) => a.month.localeCompare(b.month));
