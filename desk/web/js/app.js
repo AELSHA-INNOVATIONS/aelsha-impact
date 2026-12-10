@@ -1,6 +1,7 @@
 // Manna Writer's Desk (ADR 0050). Plain JS modules, Firebase SDK from Google's
 // CDN, no build. All user text is set with textContent, never innerHTML.
 import { firebaseConfig, FIREBASE_SDK, PUBLISH_WORKFLOW_URL } from './config.js';
+import { writerLangs, langChoices, langFilters, byLang } from './langpick.js';
 import {
   LANGS, CADENCES, validate, measureFor, size, minutes, THOUGHT_MAX,
   BOOKS, TITLES, NAME_MAX, LINE_MAX, PROFILE_POLICY, parseRef, plainProblems, validateProfile,
@@ -37,6 +38,11 @@ const say = (text) => show(h('div', { class: 'card' }, h('p', {}, text)));
 
 // ---- Firebase ------------------------------------------------------------------
 let fb, auth, db, user, roles, profile;
+// The languages of the writer's own pieces, kept from My pieces for the editor and calendar.
+let myPieceLangsSeen = [];
+const myLangs = () => writerLangs(profile, myPieceLangsSeen, roles);
+const langsLine = () => h('p', { class: 'langs-line' }, h('b', {}, `Manna in ${LANGS.length} languages. `),
+  `${LANGS.map((l) => LANG_NAMES[l]).join(', ')}. Write in a language you know well; each piece goes to readers of that language, in the app and on aelsha.in.`);
 const LOCAL = ['localhost', '127.0.0.1'].includes(location.hostname);
 
 async function loadFirebase() {
@@ -480,13 +486,25 @@ function randomId() {
 async function viewMine() {
   const q = fb.query(fb.collection(db, 'pieces'), fb.where('authorUid', '==', user.uid), fb.orderBy('date', 'desc'));
   const snap = await fb.getDocs(q);
+  const docs = snap.docs.map((d) => ({ id: d.id, data: d.data(), lang: d.data().lang }));
+  myPieceLangsSeen = [...new Set(docs.map((d) => d.lang))];
+  const filters = langFilters(docs);
+  const list = h('div', {});
+  const draw = (lang) => list.replaceChildren(...byLang(docs, lang).map(({ id, data }) => pieceCard(id, data, [
+    ['draft', 'changes', 'submitted', 'approved'].includes(data.status) && h('button', { class: 'secondary', onclick: () => editPiece(id, data) }, 'Open'),
+    data.status !== 'withdrawn' && h('button', { class: 'link', onclick: () => withdraw(id, data, viewMine) }, 'Withdraw'),
+  ])));
+  // Only a writer with pieces in more than one language needs the filter.
+  const filter = filters.length > 2 ? h('select', { id: 'mine-lang', 'aria-label': 'Show pieces in' },
+    ...filters.map((l) => h('option', { value: l }, l === 'all' ? 'All languages' : LANG_NAMES[l]))) : null;
+  if (filter) filter.onchange = () => draw(filter.value);
   show(
     h('div', { class: 'row' }, h('h1', {}, 'My pieces'), h('button', { class: 'primary', onclick: () => editPiece(null) }, 'Write a new piece')),
+    langsLine(),
     snap.empty ? h('p', { class: 'muted' }, 'Nothing yet. Write several and give each a date; they go out on their own once approved.') : null,
-    ...snap.docs.map((d) => pieceCard(d.id, d.data(), [
-      ['draft', 'changes', 'submitted', 'approved'].includes(d.data().status) && h('button', { class: 'secondary', onclick: () => editPiece(d.id, d.data()) }, 'Open'),
-      d.data().status !== 'withdrawn' && h('button', { class: 'link', onclick: () => withdraw(d.id, d.data(), viewMine) }, 'Withdraw'),
-    ])));
+    filter ? h('div', { class: 'row' }, h('label', { for: 'mine-lang' }, 'Show pieces in'), filter) : null,
+    list);
+  draw('all');
 }
 
 function pieceCard(id, p, actions = []) {
@@ -573,9 +591,14 @@ function moreVerses(start, onChange) {
 }
 
 function editPiece(id, existing) {
-  const p = existing ?? { lang: roles.editor[0] ?? 'en', cadence: 'weekly', date: '', title: '', verse: '', passage: '', reflection: '', prayer: '', thought: '', series: '', care: false };
+  const choice = langChoices(myLangs(), existing?.lang);
+  const langOption = (l) => h('option', { value: l, selected: l === choice.selected }, LANG_NAMES[l]);
+  const p = existing ?? { lang: choice.selected, cadence: 'weekly', date: '', title: '', verse: '', passage: '', reflection: '', prayer: '', thought: '', series: '', care: false };
   const f = {
-    lang: h('select', {}, ...LANGS.map((l) => h('option', { value: l, selected: l === p.lang }, LANG_NAMES[l]))),
+    // Their own languages first, so the usual choice is at the top (languages-panel.md).
+    lang: h('select', { 'aria-label': 'Language' }, ...(choice.mine.length
+      ? [h('optgroup', { label: 'Your languages' }, ...choice.mine.map(langOption)), h('optgroup', { label: 'Other languages' }, ...choice.others.map(langOption))]
+      : LANGS.map(langOption))),
     cadence: h('select', {}, ...CADENCES.map((c) => h('option', { value: c, selected: c === p.cadence }, c))),
     date: h('input', { type: 'date', value: p.date }),
     series: h('input', { value: p.series ?? '', placeholder: 'optional, e.g. Psalms of trust' }),
@@ -861,7 +884,8 @@ function adminProfileRow(p, reload) {
 
 // ---- calendar ------------------------------------------------------------------------------
 async function viewCalendar() {
-  const pick = h('select', {}, ...LANGS.map((l) => h('option', { value: l }, LANG_NAMES[l])));
+  const first = langChoices(myLangs(), undefined).selected;
+  const pick = h('select', { 'aria-label': 'Language' }, ...LANGS.map((l) => h('option', { value: l, selected: l === first }, LANG_NAMES[l])));
   const cad = h('select', {}, ...CADENCES.map((c) => h('option', { value: c, selected: c === 'weekly' }, c)));
   const grid = h('div', { class: 'cal' });
   const draw = async () => {
@@ -869,7 +893,7 @@ async function viewCalendar() {
     const dates = candidates(cad.value, cad.value === 'daily' ? 42 : cad.value === 'weekly' ? 16 : 6);
     const cells = await Promise.all(dates.map(async (date) => {
       const filled = (await fb.getDoc(ref(`slots/${slotKey({ lang: pick.value, cadence: cad.value, date })}`))).exists();
-      return h('div', { class: filled ? 'filled' : 'open' }, date, h('br'), filled ? 'Filled' : 'Open');
+      return h('div', { class: filled ? 'filled' : 'open' }, date, h('br'), filled ? 'Filled' : 'Open', h('span', { class: 'cal-lang' }, ` · ${pick.value}`));
     }));
     grid.replaceChildren(...cells);
   };

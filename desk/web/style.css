@@ -88,3 +88,6 @@ ins { text-decoration:underline; background:#e7f1e4; } del { text-decoration:lin
 .picker { flex-wrap: wrap; gap: .5rem; }
 .picker select { min-height: 44px; max-width: 100%; }
 .more-list > .row { align-items: center; gap: .5rem; flex-wrap: wrap; }
+.langs-line { background: #FBF7EF; border-left: 4px solid #A8741F; padding: .6rem .8rem; border-radius: 6px; }
+.langs-line b { font-size: 1.05em; }
+.cal-lang { color: #6b5a4a; font-size: .85em; }
