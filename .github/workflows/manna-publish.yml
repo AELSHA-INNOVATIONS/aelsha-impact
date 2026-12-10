@@ -1,0 +1,85 @@
+# Manna publisher (ADR 0049, 0050 in aelsha-firstfruits). Runs only from main: the Workload Identity
+# provider in aelsha-manna trusts AELSHA-INNOVATIONS/aelsha-impact on refs/heads/main and nothing else.
+#
+# Reads approved pieces from the Desk's Firestore (project aelsha-manna), signs them and deploys the whole
+# files site to the neutral Hosting site inside aelsha-manna (never the default aelsha-manna.web.app; the
+# host name must not reveal Aelsha or Manna, ADR 0008): https://<MANNA_FILES_SITE>.web.app/manna/<lang>/...
+# Every deploy replaces the whole release, so withdrawn and deleted pieces leave with no public history.
+# Keyless: Workload Identity Federation, no JSON key. The only secret is the signing key.
+# Until the variables below exist the job is skipped, so merging this file changes nothing by itself.
+#
+# Repo variables: MANNA_WIF_PROVIDER, MANNA_SERVICE_ACCOUNT, MANNA_FILES_SITE (app-files-k7q2m9),
+#                 MANNA_FILES_BASE_URL (https://app-files-k7q2m9.web.app: unchanged files keep their bytes),
+#                 MANNA_KEY_ID (optional, default k1)
+# Repo secret:    MANNA_SIGNING_KEY (EC P-256 private key PEM, PKCS#8 or SEC1 "EC PRIVATE KEY")
+name: Manna publish
+
+on:
+  schedule:
+    - cron: '15 0,12 * * *'  # twice daily (UTC); pieces go out up to 2 days ahead
+  workflow_dispatch:          # "Publish now" from the Desk's Admin page
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: manna-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: vars.MANNA_WIF_PROVIDER != '' && vars.MANNA_SERVICE_ACCOUNT != '' && vars.MANNA_FILES_SITE != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: desk
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '22'
+
+      - name: Tests (format and publisher)
+        run: npm test   # node --test only; no packages installed
+
+      # Google's official action, pinned by commit (v2.1.13). The aelsha-impact repo pins v3.0.0
+      # (7c6bc770dae815cd3e89ee6cdf493a5fab2cc093) for impact-weekly; either works here.
+      - id: gcp
+        uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2.1.13
+        with:
+          workload_identity_provider: ${{ vars.MANNA_WIF_PROVIDER }}
+          service_account: ${{ vars.MANNA_SERVICE_ACCOUNT }}
+          token_format: access_token
+          access_token_lifetime: 600s
+          create_credentials_file: true   # firebase-tools deploys with the same identity (ADC)
+
+      - name: Build the signed files
+        env:
+          GOOGLE_OAUTH_ACCESS_TOKEN: ${{ steps.gcp.outputs.access_token }}
+          MANNA_SIGNING_KEY: ${{ secrets.MANNA_SIGNING_KEY }}
+          MANNA_KEY_ID: ${{ vars.MANNA_KEY_ID || 'k1' }}
+          MANNA_FILES_SITE: ${{ vars.MANNA_FILES_SITE }}
+          MANNA_FILES_BASE_URL: ${{ vars.MANNA_FILES_BASE_URL }}
+        run: node publish/run.mjs "$RUNNER_TEMP/manna-site"
+
+      # An empty build would deploy an empty site and wipe Manna from every phone's next refresh.
+      - name: Watchdog (fail loudly if nothing was built)
+        run: |
+          n=$(find "$RUNNER_TEMP/manna-site/public/manna" -name '*.json' -type f 2>/dev/null | wc -l)
+          echo "Built $n signed files."
+          if [ "$n" -eq 0 ]; then
+            echo "::error title=Manna publish::Zero files built. Nothing deployed; the live files stay as they were."
+            exit 1
+          fi
+
+      # firebase.json names the site ("hosting": {"site": ...}); --only hosting:<site> says it again.
+      - name: Deploy to the neutral files site (replaces the whole release)
+        working-directory: ${{ runner.temp }}/manna-site
+        env:
+          MANNA_FILES_SITE: ${{ vars.MANNA_FILES_SITE }}
+        run: npx --yes firebase-tools@15.38.1 deploy --only "hosting:$MANNA_FILES_SITE" --project aelsha-manna --non-interactive

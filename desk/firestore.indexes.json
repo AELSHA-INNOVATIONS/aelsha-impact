@@ -1,0 +1,11 @@
+{
+  "indexes": [
+    { "collectionGroup": "pieces", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "authorUid", "order": "ASCENDING" }, { "fieldPath": "date", "order": "DESCENDING" } ] },
+    { "collectionGroup": "pieces", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "lang", "order": "ASCENDING" }, { "fieldPath": "status", "order": "ASCENDING" }, { "fieldPath": "date", "order": "ASCENDING" } ] },
+    { "collectionGroup": "pieces", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "lang", "order": "ASCENDING" }, { "fieldPath": "date", "order": "DESCENDING" } ] }
+  ],
+  "fieldOverrides": []
+}
