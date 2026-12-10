@@ -50,6 +50,53 @@ service cloud.firestore {
         && request.resource.data.keys().hasOnly(['email', 'roles']);
     }
 
+    // ---- requests to write ------------------------------------------------------
+    // requests/{uid}: { email, name, langs, church, about, adult, creed, at, state }
+    // Anyone signed in with a verified Google account and no role or invite may ask once,
+    // while an admin has asking switched on (config/desk.asking, on when unset).
+    // Only an admin decides: approving writes roles/{uid} (admin-only, above) and deletes
+    // the request in one batch. Declining erases the personal details and keeps only
+    // { email, state, decidedAt }, so the same account cannot ask again until an admin
+    // clears it. Nothing here lets a requester give themselves a role.
+    function askingOpen() {
+      return !exists(/databases/$(db)/documents/config/desk)
+        || get(/databases/$(db)/documents/config/desk).data.get('asking', true) != false;
+    }
+    function validRequest(d) {
+      return d.keys().hasOnly(['email', 'name', 'langs', 'church', 'about', 'adult', 'creed', 'at', 'state'])
+        && d.keys().hasAll(['email', 'name', 'langs', 'church', 'about', 'adult', 'creed', 'at', 'state'])
+        && d.email == request.auth.token.email
+        && d.name is string && d.name.size() >= 2 && d.name.size() <= 80
+        && d.langs is list && d.langs.size() >= 1 && d.langs.size() <= 10 && d.langs.hasOnly(langs())
+        && d.church is string && d.church.size() <= 120
+        && d.about is string && d.about.size() >= 20 && d.about.size() <= 800
+        && d.adult == true && d.creed == true
+        && recent(d.at) && d.state == 'waiting';
+    }
+    match /requests/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isAdmin());
+      allow create: if signedIn() && request.auth.uid == uid
+        && request.auth.token.email_verified == true
+        && !exists(/databases/$(db)/documents/roles/$(request.auth.uid))
+        && !exists(/databases/$(db)/documents/invites/$(request.auth.token.email))
+        && askingOpen()
+        && validRequest(request.resource.data);
+      allow update: if isAdmin() && resource.data.state == 'waiting'
+        && request.resource.data.keys().hasOnly(['email', 'state', 'decidedAt'])
+        && request.resource.data.email == resource.data.email
+        && request.resource.data.state == 'declined' && recent(request.resource.data.decidedAt);
+      // The person takes back a waiting request, or clears it when they claim an invite.
+      allow delete: if isAdmin()
+        || (signedIn() && request.auth.uid == uid && (resource.data.state == 'waiting'
+          || exists(/databases/$(db)/documents/invites/$(request.auth.token.email))));
+    }
+    // config/desk: { asking: bool }  admins switch "Ask to write" on and off.
+    match /config/desk {
+      allow read: if signedIn();
+      allow write: if isAdmin() && request.resource.data.keys().hasOnly(['asking'])
+        && request.resource.data.asking is bool;
+    }
+
     // ---- writer profiles (ADR 0051) ---------------------------------------------
     // The author writes draft, consent, review (none|changes -> waiting, waiting -> none)
     // and removal. A language editor who is not the author copies draft to live exactly

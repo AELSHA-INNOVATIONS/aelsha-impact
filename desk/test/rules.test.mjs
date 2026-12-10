@@ -453,5 +453,84 @@ test('profile audit records: only the writer, editors and admins, a recent time 
   await assertSucceeds(setDoc(doc(as('admin'), 'profiles/writer/audit/b7'), rec('admin', { action: 'takedown' })));
 });
 
+// ---- requests to write ----------------------------------------------------------
+const REQ = () => ({ email: 'new@example.org', name: 'Sis. Grace', langs: ['ta', 'en'], church: 'CSI Chennai',
+  about: 'I teach Sunday school and would love to write.', adult: true, creed: true, at: Date.now(), state: 'waiting' });
+
+test('anyone signed in may ask once to write; the request must be their own and well formed', async () => {
+  const db = newcomer();
+  await assertFails(setDoc(doc(db, 'requests/other'), REQ()));                       // not their uid
+  await assertFails(setDoc(doc(db, 'requests/new'), { ...REQ(), email: 'x@example.org' }));
+  await assertFails(setDoc(doc(db, 'requests/new'), { ...REQ(), state: 'declined' }));
+  await assertFails(setDoc(doc(db, 'requests/new'), { ...REQ(), adult: false }));
+  await assertFails(setDoc(doc(db, 'requests/new'), { ...REQ(), creed: false }));
+  await assertFails(setDoc(doc(db, 'requests/new'), { ...REQ(), langs: [] }));
+  await assertFails(setDoc(doc(db, 'requests/new'), { ...REQ(), langs: ['xx'] }));
+  await assertFails(setDoc(doc(db, 'requests/new'), { ...REQ(), about: 'hi' }));
+  await assertFails(setDoc(doc(db, 'requests/new'), { ...REQ(), about: 'a'.repeat(801) }));
+  await assertFails(setDoc(doc(db, 'requests/new'), { ...REQ(), at: Date.now() - 3600000 }));
+  await assertFails(setDoc(doc(db, 'requests/new'), { ...REQ(), roles: ROLES.admin }));   // no extra keys
+  const unverified = env.authenticatedContext('new', { email: 'new@example.org', email_verified: false }).firestore();
+  await assertFails(setDoc(doc(unverified, 'requests/new'), REQ()));
+  await assertSucceeds(setDoc(doc(db, 'requests/new'), REQ()));
+  await assertSucceeds(getDoc(doc(db, 'requests/new')));
+  await assertFails(setDoc(doc(db, 'requests/new'), { ...REQ(), name: 'Changed' }));   // no edits after sending
+  await assertFails(getDoc(doc(as('writer'), 'requests/new')));
+  await assertFails(getDoc(doc(as('taEditor'), 'requests/new')));
+  await assertSucceeds(getDoc(doc(as('admin'), 'requests/new')));
+});
+
+test('people with a role or an invite do not ask', async () => {
+  await assertFails(setDoc(doc(as('writer'), 'requests/writer'), { ...REQ(), email: 'writer@example.org' }));
+  await put('invites/new@example.org', { roles: ROLES.writer });
+  await assertFails(setDoc(doc(newcomer(), 'requests/new'), REQ()));
+});
+
+test('a request never gives a role: only an admin approves, by writing roles and deleting the request', async () => {
+  await put('requests/new', REQ());
+  const db = newcomer();
+  await assertFails(setDoc(doc(db, 'roles/new'), { email: 'new@example.org', roles: ROLES.writer }));
+  await assertFails(updateDoc(doc(db, 'requests/new'), { state: 'declined', decidedAt: Date.now() }));
+  await assertFails(updateDoc(doc(as('taEditor'), 'requests/new'), { state: 'declined', decidedAt: Date.now() }));
+  const a = as('admin');
+  const b = writeBatch(a);
+  b.set(doc(a, 'roles/new'), { email: 'new@example.org', roles: ROLES.writer });
+  b.delete(doc(a, 'requests/new'));
+  await assertSucceeds(b.commit());
+});
+
+test('declining keeps the request so the same account cannot ask again until an admin clears it', async () => {
+  await put('requests/new', REQ());
+  const a = as('admin');
+  await assertFails(updateDoc(doc(a, 'requests/new'), { state: 'approved', decidedAt: Date.now() }));
+  await assertFails(updateDoc(doc(a, 'requests/new'), { state: 'declined', decidedAt: Date.now(), name: 'x' }));
+  await assertFails(updateDoc(doc(a, 'requests/new'), { state: 'declined', decidedAt: Date.now() })); // keeps their details
+  await assertSucceeds(setDoc(doc(a, 'requests/new'), { email: 'new@example.org', state: 'declined', decidedAt: Date.now() }));
+  await assertFails(setDoc(doc(a, 'requests/new'), { email: 'new@example.org', state: 'declined', decidedAt: Date.now() })); // only once
+  const db = newcomer();
+  await assertSucceeds(getDoc(doc(db, 'requests/new')));
+  await assertFails(deleteDoc(doc(db, 'requests/new')));
+  await assertFails(setDoc(doc(db, 'requests/new'), REQ()));
+  await assertSucceeds(deleteDoc(doc(a, 'requests/new')));          // let them ask again
+  await assertSucceeds(setDoc(doc(db, 'requests/new'), REQ()));
+  await assertSucceeds(deleteDoc(doc(db, 'requests/new')));         // take it back while waiting
+});
+
+test('an admin can close asking; an invited person clears their own declined request when they claim', async () => {
+  await assertFails(setDoc(doc(as('writer'), 'config/desk'), { asking: false }));
+  await assertSucceeds(setDoc(doc(as('admin'), 'config/desk'), { asking: false }));
+  await assertFails(setDoc(doc(newcomer(), 'requests/new'), REQ()));
+  await assertSucceeds(setDoc(doc(as('admin'), 'config/desk'), { asking: true }));
+  await assertSucceeds(setDoc(doc(newcomer(), 'requests/new'), REQ()));
+  await put('requests/new', { email: 'new@example.org', state: 'declined', decidedAt: 1 });
+  await put('invites/new@example.org', { roles: ROLES.writer });
+  const db = newcomer();
+  const b = writeBatch(db);
+  b.set(doc(db, 'roles/new'), { email: 'new@example.org', roles: ROLES.writer });
+  b.delete(doc(db, 'invites/new@example.org'));
+  b.delete(doc(db, 'requests/new'));
+  await assertSucceeds(b.commit());
+});
+
 function assert(ok) { if (!ok) throw new Error('assertion failed'); }
 }
