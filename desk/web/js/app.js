@@ -10,6 +10,9 @@ import {
   needsConsent, profileDiff, changedBioLangs, diffWords, profileStatus, approvalBlock, approvalUpdate, changesUpdate,
   removalValue, takedownValue, snapshotFor, pieceAuthor, bioLangs, monogram, counter, bioCounter, kindHints, bioHints, autoChecks, countryOptions,
 } from './about.js';
+import {
+  chapters, verses, counts, pickVerse, pickPassage, verseChoices, passageChoices, MORE_MAX,
+} from './versepick.js';
 
 const main = document.getElementById('main');
 const nav = document.getElementById('nav');
@@ -495,6 +498,80 @@ function pieceCard(id, p, actions = []) {
     h('div', { class: 'row' }, ...actions));
 }
 
+// ---- verse pickers -------------------------------------------------------------
+// Lists only, no typing: book, chapter, then verses, so every reference is a real place (KJV numbering).
+const opts = (sel, items, current) => {
+  sel.replaceChildren(...items.map(([v, label]) => h('option', { value: v }, label)));
+  if (items.some(([v]) => String(v) === String(current))) sel.value = String(current);
+};
+const bookOpts = (none) => [['', none], ...BOOKS.map((b) => [b, bookName(b)])];
+
+/** A key verse or a "More verses" entry: book, chapter, first verse, 1 to 3 verses. */
+function versePicker(prefix, label, ref, onChange, none = 'Choose a book') {
+  const c = verseChoices(ref);
+  const s = { book: h('select', { id: `${prefix}-book`, 'aria-label': `${label}: book` }), chapter: h('select', { 'aria-label': `${label}: chapter` }),
+    from: h('select', { 'aria-label': `${label}: first verse` }), count: h('select', { 'aria-label': `${label}: how many verses` }) };
+  const fill = (want = {}) => {
+    opts(s.book, bookOpts(none), want.book ?? s.book.value);
+    const b = s.book.value;
+    opts(s.chapter, chapters(b).map((n) => [n, `Chapter ${n}`]), want.chapter ?? s.chapter.value);
+    opts(s.from, verses(b, s.chapter.value).map((n) => [n, `Verse ${n}`]), want.from ?? s.from.value);
+    opts(s.count, counts(b, s.chapter.value, s.from.value).map((n) => [n, n === 1 ? 'one verse' : `${n} verses`]), want.count ?? s.count.value);
+    for (const k of ['chapter', 'from', 'count']) s[k].hidden = !b;
+  };
+  fill(c);
+  for (const el of Object.values(s)) el.addEventListener('change', () => { fill(); onChange(); });
+  const value = () => pickVerse({ book: s.book.value, chapter: s.chapter.value, from: s.from.value, count: s.count.value });
+  return { el: h('div', { class: 'row picker' }, s.book, s.chapter, s.from, s.count), value };
+}
+
+/** The wider passage: book, chapter, then the whole chapter, two chapters or a verse range. */
+function passagePicker(ref, onChange) {
+  const c = passageChoices(ref);
+  const s = { book: h('select', { id: 'pc-book', 'aria-label': 'Passage: book' }), chapter: h('select', { 'aria-label': 'Passage: chapter' }),
+    from: h('select', { 'aria-label': 'Passage: from' }), to: h('select', { 'aria-label': 'Passage: to verse' }) };
+  const fill = (want = {}) => {
+    opts(s.book, bookOpts('No passage'), want.book ?? s.book.value);
+    const b = s.book.value;
+    opts(s.chapter, chapters(b).map((n) => [n, `Chapter ${n}`]), want.chapter ?? s.chapter.value);
+    const two = Number(s.chapter.value) < chapters(b).length ? [['two', 'This chapter and the next']] : [];
+    opts(s.from, [['whole', 'The whole chapter'], ...two, ...verses(b, s.chapter.value).map((n) => [n, `From verse ${n}`])], want.from ?? s.from.value);
+    const from = Number(s.from.value);
+    opts(s.to, from ? verses(b, s.chapter.value).filter((n) => n >= from).map((n) => [n, `to verse ${n}`]) : [], want.to ?? s.to.value);
+    s.chapter.hidden = !b; s.from.hidden = !b; s.to.hidden = !b || !from;
+  };
+  fill(c);
+  for (const el of Object.values(s)) el.addEventListener('change', () => { fill(); onChange(); });
+  const value = () => pickPassage({ book: s.book.value, chapter: s.chapter.value, from: s.from.value, to: s.to.value });
+  return { el: h('div', { class: 'row picker' }, s.book, s.chapter, s.from, s.to), value };
+}
+
+/** "More verses": up to MORE_MAX pickers, each removable, added with "+ Add a verse". */
+function moreVerses(start, onChange) {
+  const list = h('div', { class: 'more-list' });
+  const rows = [];
+  const add = h('button', { type: 'button', class: 'link' }, '+ Add a verse');
+  const sync = (notify = true) => {
+    add.disabled = rows.length >= MORE_MAX;
+    add.textContent = rows.length >= MORE_MAX ? `Up to ${MORE_MAX} more verses` : '+ Add a verse';
+    if (notify) onChange();
+  };
+  const addRow = (ref = '') => {
+    const n = rows.length + 1;
+    const p = versePicker(`more-${Date.now()}-${n}`, `More verse ${n}`, ref, onChange);
+    const row = { p, el: null };
+    row.el = h('div', { class: 'row' }, p.el, h('button', { type: 'button', class: 'link', 'aria-label': `Remove more verse ${n}`,
+      onclick: () => { rows.splice(rows.indexOf(row), 1); row.el.remove(); sync(); } }, 'Remove'));
+    rows.push(row); list.append(row.el);
+  };
+  add.addEventListener('click', () => { if (rows.length < MORE_MAX) { addRow(); sync(); } });
+  for (const r of (Array.isArray(start) ? start : []).slice(0, MORE_MAX)) addRow(r);
+  sync(false);
+  // A row with no book chosen yet is left out.
+  const value = () => rows.map((r) => r.p.value()).filter((v) => v);
+  return { el: h('div', {}, list, add), value };
+}
+
 function editPiece(id, existing) {
   const p = existing ?? { lang: roles.editor[0] ?? 'en', cadence: 'weekly', date: '', title: '', verse: '', passage: '', reflection: '', prayer: '', thought: '', series: '', care: false };
   const f = {
@@ -503,17 +580,20 @@ function editPiece(id, existing) {
     date: h('input', { type: 'date', value: p.date }),
     series: h('input', { value: p.series ?? '', placeholder: 'optional, e.g. Psalms of trust' }),
     title: h('input', { value: p.title }),
-    verse: h('input', { value: p.verse, placeholder: 'e.g. PHP 4:6-7' }),
-    passage: h('input', { value: p.passage ?? '', placeholder: 'optional, e.g. PHP 4:4-9' }),
     reflection: h('textarea', { class: 'long' }), prayer: h('textarea', {}), thought: h('input', { value: p.thought }),
     care: h('input', { type: 'checkbox', checked: !!p.care }),
   };
   f.reflection.value = p.reflection; f.prayer.value = p.prayer;
+  const pick = {
+    verse: versePicker('kv', 'Key verse', p.verse, () => refresh()),
+    passage: passagePicker(p.passage ?? '', () => refresh()),
+    more: moreVerses(p.more, () => refresh()),
+  };
   const counters = { reflection: h('div', { class: 'count' }), prayer: h('div', { class: 'count' }), thought: h('div', { class: 'count' }) };
   const problems = h('div', { class: 'problems' });
   const preview = h('div', { class: 'card preview' });
 
-  const read = () => ({ ...p, lang: f.lang.value, cadence: f.cadence.value, date: f.date.value, series: f.series.value.trim(), title: f.title.value.trim(), verse: f.verse.value.trim().toUpperCase(), passage: f.passage.value.trim().toUpperCase(), reflection: f.reflection.value.trim(), prayer: f.prayer.value.trim(), thought: f.thought.value.trim(), care: f.care.checked, author: pieceAuthor(profile, f.lang.value) ?? { id: 'pending0', name: '' } });
+  const read = () => ({ ...p, lang: f.lang.value, cadence: f.cadence.value, date: f.date.value, series: f.series.value.trim(), title: f.title.value.trim(), verse: pick.verse.value() ?? '', passage: pick.passage.value() ?? '', more: pick.more.value(), reflection: f.reflection.value.trim(), prayer: f.prayer.value.trim(), thought: f.thought.value.trim(), care: f.care.checked, author: pieceAuthor(profile, f.lang.value) ?? { id: 'pending0', name: '' } });
   const refresh = () => {
     const d = read(); const m = measureFor(d.lang); const unit = m.unit === 'chars' ? 'characters' : 'words';
     for (const k of ['reflection', 'prayer']) {
@@ -524,8 +604,9 @@ function editPiece(id, existing) {
     const list = validate(d);
     problems.replaceChildren(...list.map((x) => h('div', {}, '• ', x)));
     preview.replaceChildren(h('p', { class: 'muted' }, `Preview · about ${minutes(d)} min`), h('h2', {}, d.title), h('p', { class: 'thought' }, d.thought),
-      h('p', { class: 'verse' }, `${d.verse}: readers see this verse from their own Bible`),
-      ...d.reflection.split(/\n\s*\n/).map((para) => h('p', {}, para)), h('div', { class: 'prayer' }, d.prayer), h('p', { class: 'muted' }, d.author.name));
+      h('p', { class: 'verse' }, `${verseLabel(d.verse)}: readers see this verse from their own Bible`),
+      ...d.reflection.split(/\n\s*\n/).map((para) => h('p', {}, para)),
+      d.more.length ? h('p', { class: 'muted' }, `More verses: ${d.more.map(verseLabel).join(' · ')}`) : null, h('div', { class: 'prayer' }, d.prayer), h('p', { class: 'muted' }, d.author.name));
     return list;
   };
   for (const el of Object.values(f)) el.addEventListener('input', refresh);
@@ -538,7 +619,7 @@ function editPiece(id, existing) {
     // The author line is {id, name, role?, ministry?} (ADR 0051); the publisher rebuilds it from the
     // live page, and shows 'A Manna writer' until the page is first approved.
     const data = { authorUid: user.uid, author: pieceAuthor(profile, d.lang),
-      lang: d.lang, cadence: d.cadence, date: d.date, title: d.title, verse: d.verse, passage: d.passage, reflection: d.reflection, prayer: d.prayer, thought: d.thought,
+      lang: d.lang, cadence: d.cadence, date: d.date, title: d.title, verse: d.verse, passage: d.passage, more: d.more, reflection: d.reflection, prayer: d.prayer, thought: d.thought,
       series: d.series, care: d.care, status, rev, approvals: { editor: null, doctrine: null }, notes: existing?.notes ?? '', updatedAt: now() };
     try {
       const pieceId = id ?? fb.doc(fb.collection(db, 'pieces')).id;
@@ -559,7 +640,10 @@ function editPiece(id, existing) {
     h('div', { class: 'row' }, h('div', {}, h('label', {}, 'Language'), f.lang), h('div', {}, h('label', {}, 'How often'), f.cadence), h('div', {}, h('label', {}, 'Release date'), f.date),
       h('button', { class: 'link', onclick: async () => { f.date.value = await nextFreeDate(f.lang.value, f.cadence.value); refresh(); } }, 'Next free date')),
     h('label', {}, 'Series'), f.series, h('label', {}, 'Title (2–8 words)'), f.title,
-    h('div', { class: 'row' }, h('div', {}, h('label', {}, 'Key verse (1–3 verses)'), f.verse), h('div', {}, h('label', {}, 'Wider passage'), f.passage)),
+    h('div', { class: 'field' }, h('label', { for: 'kv-book' }, 'Key verse (1–3 verses)'), pick.verse.el),
+    h('div', { class: 'field' }, h('label', { for: 'pc-book' }, 'Wider passage (optional)'), pick.passage.el),
+    h('div', { class: 'field' }, h('label', {}, 'More verses (optional, up to 5)'),
+      h('p', { class: 'muted small' }, 'Readers can open each one in their own Bible, then come back to your piece.'), pick.more.el),
     h('label', {}, 'Reflection: a real-life story or insight tied to the verse'), f.reflection, counters.reflection,
     h('label', {}, 'Prayer'), f.prayer, counters.prayer,
     h('label', {}, "Today's Thought (one line)"), f.thought, counters.thought,

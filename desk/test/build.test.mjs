@@ -35,6 +35,16 @@ test('only up to two days ahead is published', () => {
   assert.deepEqual(feb.entries.map((e) => e.id), ['en-2027-02-01-w']);
 });
 
+test('more verses go out in the writer\'s order; an empty list is left out', () => {
+  const { files } = buildFiles([
+    piece('en-2027-01-25-w', '2027-01-25', { more: ['ROM 8:28', 'ISA 41:10-11'] }),
+    piece('en-2027-01-26-w', '2027-01-26', { more: [] }),
+  ], opts);
+  const [a, b] = verifyEnvelope(files.get('manna/en/2027-01.json'), pub).entries;
+  assert.deepEqual(a.more, ['ROM 8:28', 'ISA 41:10-11']);
+  assert.equal('more' in b, false);
+});
+
 test('no email or uid ever leaves the Desk', () => {
   const { files } = buildFiles([piece('en-2027-01-25-w', '2027-01-25')], opts);
   const text = files.get('manna/en/2027-01.json');

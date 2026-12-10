@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { validate, parseRef, minutes, countChars } from '../web/js/format.js';
+import { validate, parseRef, minutes, countChars, chapterCount, verseCount, VERSE_COUNTS } from '../web/js/format.js';
 
 const words = (n) => Array.from({ length: n }, () => 'peace').join(' ');
 const good = (over = {}) => ({
@@ -30,6 +30,29 @@ test('verse must be 1 to 3 verses of a real book', () => {
   assert.match(validate(good({ verse: 'PHP 4' })).join(), /1 to 3 verses/);
   assert.equal(parseRef('1JN 4:8').book, '1JN');
   assert.equal(parseRef('GEN 1-2').chapterTo, 2);
+});
+
+test('only chapters and verses that exist (KJV numbering) are accepted', () => {
+  assert.equal(Object.keys(VERSE_COUNTS).length, 66);
+  assert.equal(Object.values(VERSE_COUNTS).flat().length, 1189);
+  assert.equal(Object.values(VERSE_COUNTS).flat().reduce((a, b) => a + b, 0), 31102);
+  assert.equal(chapterCount('PSA'), 150);
+  assert.equal(verseCount('PSA', 119), 176);
+  assert.equal(verseCount('3JN', 1), 14);
+  assert.equal(parseRef('PSA 151'), null);
+  assert.equal(parseRef('JHN 3:37'), null);
+  assert.match(validate(good({ verse: 'JHN 3:36-38' })).join(), /verse/);
+  assert.match(validate(good({ passage: 'JUD 1-2' })).join(), /passage/);
+});
+
+test('more verses: up to 5, each 1 to 3 verses, each once', () => { // app MN-34
+  assert.deepEqual(validate(good({ more: ['ROM 8:28', 'ISA 41:10-11'] })), []);
+  assert.deepEqual(validate(good({ more: [] })), []);
+  assert.match(validate(good({ more: ['PSA 23:1', 'PSA 23:2', 'PSA 23:3', 'PSA 23:4', 'PSA 23:5', 'PSA 23:6'] })).join(), /at most 5/);
+  assert.match(validate(good({ more: ['PSA 23:1-6'] })).join(), /more verse 1: 1 to 3 verses/);
+  assert.match(validate(good({ more: ['ROM 8:28', 'ROM 8:28'] })).join(), /each verse once/);
+  assert.match(validate(good({ more: 'ROM 8:28' })).join(), /a list of verses/);
+  assert.match(validate(good({ more: [42] })).join(), /more verse 1/);
 });
 
 test('passage at most two chapters', () => {

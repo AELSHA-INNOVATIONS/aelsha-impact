@@ -30,7 +30,7 @@ import {
 
 export const MAX_BYTES = 262144; // 256 KB, the app's limit for one signed file (ADR 0049)
 
-const PUBLIC_FIELDS = ['id', 'rev', 'cadence', 'date', 'title', 'verse', 'passage', 'reflection', 'prayer', 'thought', 'series', 'care'];
+const PUBLIC_FIELDS = ['id', 'rev', 'cadence', 'date', 'title', 'verse', 'passage', 'more', 'reflection', 'prayer', 'thought', 'series', 'care'];
 const AUTHOR_FIELDS = ['id', 'name', 'role', 'ministry']; // ADR 0051: no place
 export const KEEP_WITHDRAWN_DAYS = 60; // phones cache at most 60 days (ADR 0049)
 export const KEEP_WITHDRAWN_AUTHORS_DAYS = 90; // ADR 0051
@@ -63,7 +63,8 @@ export class TooBigError extends Error {
 
 function publicEntry(p) {
   const e = {};
-  for (const f of PUBLIC_FIELDS) if (p[f] !== undefined && p[f] !== null && p[f] !== '') e[f] = p[f];
+  const empty = (v) => v === undefined || v === null || v === '' || (Array.isArray(v) && v.length === 0);
+  for (const f of PUBLIC_FIELDS) if (!empty(p[f])) e[f] = p[f];
   e.author = {};
   for (const f of AUTHOR_FIELDS) if (p.author?.[f]) e.author[f] = p.author[f];
   e.minutes = minutes(p);

@@ -76,15 +76,24 @@ async function asUser(browser, email, name, fn) {
     const f = page.locator('main input:not([type])');
     await f.nth(0).fill(''); // series
     await f.nth(1).fill('Peace that stands guard');
-    await f.nth(2).fill('PHP 4:6-7'); await f.nth(3).fill('PHP 4:4-9');
+    // Verse pickers: lists only (book, chapter, verses), then one "More verses" entry.
+    const sel = (label, v) => page.selectOption(`select[aria-label="${label}"]`, String(v));
+    await sel('Key verse: book', 'PHP'); await sel('Key verse: chapter', 4); await sel('Key verse: first verse', 6); await sel('Key verse: how many verses', 2);
+    await sel('Passage: book', 'PHP'); await sel('Passage: chapter', 4); await sel('Passage: from', 4); await sel('Passage: to verse', 9);
+    await page.click('text=+ Add a verse');
+    await sel('More verse 1: book', 'ROM'); await sel('More verse 1: chapter', 8); await sel('More verse 1: first verse', 28);
     await page.locator('textarea').nth(0).fill(words(260));
     await page.locator('textarea').nth(1).fill(words(40).replace(/\n/g, ''));
-    await f.nth(4).fill('Worry knocks; peace answers the door.');
+    await f.nth(2).fill('Worry knocks; peace answers the door.');
     await page.screenshot({ path: OUT + '/1-writer-editor.png', fullPage: true });
     await page.click('text=Send for review');
     await page.waitForSelector('text=Waiting for review');
     await page.screenshot({ path: OUT + '/2-writer-list.png', fullPage: true });
   });
+  const verses = await (await fetch(`${FS}/pieces`, { headers: H })).json();
+  const pf = verses.documents[0].fields;
+  const got = [pf.verse.stringValue, pf.passage.stringValue, (pf.more.arrayValue.values || []).map((v) => v.stringValue).join()].join(' | ');
+  if (got !== 'PHP 4:6-7 | PHP 4:4-9 | ROM 8:28') throw new Error('verse pickers saved ' + got);
   console.log('after writer', await piecesStatus(), await profileState());
   for (const [email, name] of [['ed@example.org', 'Editor'], ['doc@example.org', 'Doctrine']]) {
     await asUser(browser, email, name, async (page) => {

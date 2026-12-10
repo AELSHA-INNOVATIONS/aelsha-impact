@@ -83,3 +83,8 @@ button.link.quiet { color:var(--muted); text-decoration:underline; }
 ins { text-decoration:underline; background:#e7f1e4; } del { text-decoration:line-through; background:#f3e6e0; }
 .ok { color:#2f5d2a; } .warn { color:var(--amber); font-weight:600; }
 .admin-profile { border-top:1px solid var(--line); padding:8px 0; }
+
+/* Verse pickers (piece editor): book, chapter, verses; wraps on narrow screens. */
+.picker { flex-wrap: wrap; gap: .5rem; }
+.picker select { min-height: 44px; max-width: 100%; }
+.more-list > .row { align-items: center; gap: .5rem; flex-wrap: wrap; }

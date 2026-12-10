@@ -102,6 +102,12 @@ test('writers create their own drafts only, never approved ones', async () => {
   await assertFails(setDoc(doc(as('taEditor'), 'pieces/p4'), { ...PIECE, authorUid: 'taEditor' }));
 });
 
+test('a piece may carry up to five more verses as a list', async () => {
+  await assertSucceeds(setDoc(doc(as('writer'), 'pieces/m1'), { ...PIECE, more: ['ROM 8:28', 'ISA 41:10'] }));
+  await assertFails(setDoc(doc(as('writer'), 'pieces/m2'), { ...PIECE, more: ['PSA 23:1', 'PSA 23:2', 'PSA 23:3', 'PSA 23:4', 'PSA 23:5', 'PSA 23:6'] }));
+  await assertFails(setDoc(doc(as('writer'), 'pieces/m3'), { ...PIECE, more: 'ROM 8:28' }));
+});
+
 test('other writers cannot read or change my pieces', async () => {
   await put('pieces/p1', PIECE);
   await assertFails(getDoc(doc(as('writer2'), 'pieces/p1')));
